@@ -35,14 +35,25 @@ persistence, API; Frontend owns setup/search/preview UX.
 
 ## What exists in this repo
 
-`andrew` = `main` (Sanjay's FastAPI + Chroma backend) merged with `testing-environment` (Parth's ML/eval work).
+Branches: `testing-environment` = Parth's desktop app (Sanjay's Tauri frontend + hybrid backend); `andrew` = the
+ML/benchmark work (ONNX, indexing speed); `andrew-model-picker` = `testing-environment` + `andrew` + the model picker.
 
 - `refinder/embedder.py` — `Embedder` wraps Sentence Transformers; `encode` (documents) / `encode_queries`
   (queries), L2-normalized float32 so dot product == cosine. Two chunkers: `chunk` (fixed 200-token windows,
   50 overlap) and `chunk_pieces` (packs whole extractor pieces to ~200 tokens with a 50-token carry-over and keeps
   piece ranges for locations). `MODEL_PROMPTS` adds missing query/document prefixes (bge query instruction, nomic);
   `REMOTE_CODE_MODELS` enables trust_remote_code. `DEFAULT_MODEL` is still `all-MiniLM-L6-v2`; the PRD's MVP model
-  is `BAAI/bge-small-en-v1.5` (384-d).
+  is `BAAI/bge-small-en-v1.5` (384-d). On CPU, models load in float32, and `ONNX_MODELS` (Harrier 270M, bge-small,
+  MiniLM) run through `refinder/onnx_encoder.py`, which exports to `.cache/onnx/` on first use, reproduces the
+  model's pooling (last-token, CLS or mean) and falls back to PyTorch on failure. `MAX_BATCH = 32` (bigger was slower).
+- `refinder/models.py` — registry of the embedding models the app offers (`MODELS`, keyed `bge-small`, `harrier-270m`,
+  `harrier-0.6b`, `minilm`, `leaf-ir`). `leaf-ir` (MongoDB/mdbr-leaf-ir, 23M) + the search extras beat Harrier 270M on every test set and indexes ~8x faster (ITERATIONS.md, "Fast models with the search extras"). Each `ModelSpec` carries its chunk budget per file (`max_chunks` + `sampling`
+  head/even), `fp16` (off for Harrier: NaN in fp16), and whether search adds the whole-file vector and a reranker.
+  `sample_chunks` is the one chunk sampler. To add a model, add a spec (and its prompts in `MODEL_PROMPTS`).
+- `refinder/indexer.py` — the ML half of indexing, no storage: `index_files(paths, embedder)` yields per file its
+  chunks (text, ordinal, location), vectors, whole-file vector and full chunk count, smallest files first, batching
+  across files and embedding repeated texts once. Giant files keep `MAX_CHUNKS_PER_FILE = 100` evenly spaced chunks.
+  Meant to be called by the backend's worker; the API doesn't use it yet.
 - `refinder/extract.py` — bridge that loads `refinder-extractors/` via importlib as `refinder_extractors`, adds
   `.eml`, and turns labelled pieces ("Page 3 Paragraph 2", "Slide 4", "Row 12") into `Piece(text, location)`.
   `extract_text` joins pieces for callers that want one string.
@@ -50,7 +61,8 @@ persistence, API; Frontend owns setup/search/preview UX.
   and `boost` (category-match bonus) search modes.
 - `evaluation/server.py` + `evaluation/database.py` — the FastAPI backend used by the Tauri app (`frontend/`).
   Hybrid index: `/index` extracts in parallel, builds a BM25 index over full file text and returns (keyword search
-  works immediately), then a background thread embeds up to 20 paragraph chunks per file with bge-small fp16 into
+  works immediately), then a background thread embeds each file's chunks, capped per the index's model spec
+  (`refinder/models.py`; default bge-small fp16, 20 per file), into
   Chroma (`evaluation/chroma_db/`). `/status` reports `extracting`/`embedding` progress; `/search` is literal-first:
   filename match (share of query words, squared; fuzzy) + exact-phrase bonus + RRF(k=60) of BM25 (typo-corrected)
   and dense (best chunk per file); score scaled to 0-1. `/search?mode=keyword` is plain BM25 with a "did you mean"
@@ -59,6 +71,17 @@ persistence, API; Frontend owns setup/search/preview UX.
   (doc ids are append-only, so existing vectors stay), then rebuilds BM25 over everything; `whole_computer` indexes
   the home folder minus hidden/system/app/dependency folders (`custom.list_files`). `manifest.json` keeps roots,
   absolute paths and extracted pieces so BM25 is rebuilt on restart; embedding resumes from `embedded_docs`.
+  Models: `GET /models` lists the registry; `/index` takes `model` (replace only; add keeps the index's model);
+  `POST /model` switches an index's model, keeping text + BM25 and redoing only vectors. Specs with `file_vector`
+  store one mean vector per file in the `refinder_files` Chroma collection and replace the dense ranking with best
+  chunk + file vector - size penalty, then the gte reranker on the top 30 chunks, fused by rank
+  (`_dense_ranking_plus`); other models use Parth's dense ranking unchanged. The Settings dialog has the picker.
+  `python -m evaluation.api_eval` scores every model through this real search code (ITERATIONS.md, "Models inside
+  the app's search": Harrier 270M team 0.600 vs bge-small 0.552 Hit@1; the filename/folder bonus costs OrgSmith
+  ~18 pts for every model; duplicates count as hits). `ModelSpec.w_kw` is each model's BM25 weight in the fusion
+  (Harrier 270M 0.25: team 0.633; others 1; `api_eval --w-kw` sweeps it). `/search` then starts each meaning
+  match's snippet at the chunk sentence closest to the query (`_best_sentence_snippets` in server.py; `passage`
+  is unchanged).
   `/preview`, `/raw`, `/thumbnail`, `/open` (evaluation/preview.py) serve the app's file viewer and open/reveal
   actions, only for indexed paths; the frontend renders PDFs with pdf.js and DOCX with docx-preview (`Preview.tsx`),
   PPTX as Quick Look HTML (macOS, `/quicklook/{key}/`), and highlights each result's `passage` by word overlap
@@ -74,6 +97,8 @@ persistence, API; Frontend owns setup/search/preview UX.
 - Desktop launcher: `frontend/src-tauri/src/backend.rs` starts the backend with the app and stops it on quit (reuses
   one already on :8000; dev runs `.venv` uvicorn; packaged builds run the PyInstaller backend from
   `packaging/build_backend.sh`, index in the app data dir). `npm run build:app` builds both (~1.5 GB .app).
+- `evaluation/index_bench.py` — indexing profiler: times extraction (uncached, per type, slowest files), chunking and
+  embedding per model / device / batch size, with `--cap`, `--int8`, `--limit-chunks` (extrapolates).
 - `evaluation/custom.py` — main benchmark: corpus folder + query CSV(s); auto-discovers the team's per-folder
   query CSVs (source_file/corpus_path, secondary_relevant_files, query_type, split). Dense vs BM25, Hit@1/5/10,
   Recall@10, MRR@10, graded nDCG@10, breakdowns by folder/category/file type, latency, `--chunking`, `--tree-*`.
@@ -103,6 +128,10 @@ persistence, API; Frontend owns setup/search/preview UX.
 - Best setup so far (evaluation/ITERATIONS.md): Harrier-0.6b + whole-file vector (`--file-vector 1`) + outlier
   size penalty (`--size-penalty 0.02`) + gte-reranker-modernbert-base fused by rank (`--rerank-fuse 1`):
   team 0.679 / OrgSmith 0.838 / sample 0.957 Hit@1, ~0.4 s per search. Not yet wired into the API.
+- Indexing speed (evaluation/ITERATIONS.md, "Indexing speed"): embedding is the cost (extraction ~1 min, chunking
+  ~2 s on the team corpus); 5 files hold 72% of its chunks. Capping files at 100 chunks passed the accuracy check;
+  overlap 25 or 0 failed; int8 and static models were measured and not adopted.
+  `python -m evaluation.lab --model harrier270 --set w_mean=1 w_size=0.02 w_ce=1 ce=gte --speed --key index --grid cap100`
 - 54 team-corpus files are exact duplicates (Dagem/Sanjay CS 314 slides). Ties count as hits; any rank fusion must
   give tied scores the same rank. Use `python -m evaluation.lab` (leave-one-member-out + bootstrap) for new changes.
 - Never commit corpora, results, or Chroma data (`.cache/`, `evaluation/results/`, `chroma_db/`, `datasets/`).

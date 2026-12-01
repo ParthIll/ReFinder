@@ -83,3 +83,184 @@ Base model: Qwen3 for 1–11, Harrier from 12. "Team" = held-out Hit@1 change; b
    document's first lines into metadata (used as a filter or tie-breaker) fits the semantic-only goal.
 4. Clean labels: list duplicate copies and companion files as secondary relevant files.
 5. Speed: rerank 15 chunks instead of 30, or an ONNX/quantized reranker, if 0.4 s is too slow on target hardware.
+
+# Indexing speed (Nov 11, 2026)
+
+Goal: index a folder in 5–10 minutes on a laptop without a GPU, keeping Harrier 270M's accuracy (final pipeline:
+team 0.642, OrgSmith 0.823, sample 0.957 Hit@1). Measured on an M5 Pro (CPU = 5 threads); other laptops will differ.
+Profiler: `python -m evaluation.index_bench`. Accuracy check: `python -m evaluation.lab --speed` (a shortcut passes if
+team and OrgSmith Hit@1 drop at most 1 point and the sample loses at most 1 query).
+
+## Result: team corpus (280 files), CPU, whole index including extraction
+| Setup | Chunks embedded | Whole index | 90% of files searchable |
+|---|---|---|---|
+| Harrier 270M as it loaded before (bfloat16, PyTorch) | 26,298 | ~4.5 h (1.6 chunks/s) | — |
+| + float32 | 26,298 | ~24 min (18 chunks/s) | — |
+| + ONNX Runtime | 26,298 | ~15 min (31 chunks/s) | — |
+| **+ files capped at 100 chunks, smallest first (`refinder/indexer.py`)** | **5,709** | **3.9 min** | **2.7 min** |
+| bge-small, same indexer | 5,617 | 2.0 min | 1.1 min |
+
+The last two rows are real end-to-end runs of `index_files` (offline); the others are extrapolated from 2,000 chunks.
+On the Mac GPU the full 26,298 chunks take about 3.5 min with Harrier 270M and 9–10 min with Qwen3-0.6B.
+
+## Where the time goes
+- Embedding dominates. Uncached extraction takes 1.2 min (PDFs 55 s, one 19 s; one spreadsheet 15 s), chunking 2 s.
+  With the cap, extraction is now about a quarter of Harrier's time and half of bge-small's.
+- 5 files (textbook PDFs, a spreadsheet) hold 72% of the team corpus's chunks; the median file has 12.
+
+## Experiments
+| Change | Chunks | Accuracy (team / OrgSmith / sample Hit@1) | Decision |
+|---|---|---|---|
+| **Cap files at 200 / 100 / 50 evenly spaced chunks** | 24% / 22% / 19% | +0.5 / +0.6 / +1.4 pts team (within noise); OrgSmith and sample unchanged (no file that big) | **keep 100** |
+| Chunk overlap 25 instead of 50 | 92% | 0.0 / −1.2 / +2 queries | revert |
+| Chunk overlap 0 | 94% | −1.1 / −1.0 / +3 queries | revert |
+| ONNX Runtime on CPU (float32) | — | identical vectors (cosine 1.0000) | **keep**: Harrier 270M 1.7x, bge-small and MiniLM ~10% |
+| ONNX int8 | — | vectors 0.99 cosine, OrgSmith −2 / sample −3 queries (Harrier 270M, embeddings only) | revert: no faster on Apple silicon; `index_bench --int8` to retest on Intel/AMD |
+| Batch size 16–32 instead of 64–128 | — | identical | **keep** (`MAX_BATCH = 32`): 5–15% faster on CPU and GPU |
+| Static model `minishlab/potion-retrieval-32M` | — | final pipeline 0.544 / 0.759 / 0.930 (bge-small 0.582 / 0.811 / 0.939) | not adopted: ~26,000 chunks/s on CPU, so a possible "instant first pass" later |
+| Pruning / distilling Harrier | — | not tried | needs retraining; the cap gave more for far less |
+
+### Fewer chunks in the app (Nov 12, `api_eval`, app's real search, Harrier 270M)
+Andrew's 14,223-file Downloads index, real chunker: 84,725 chunks at the 100 cap, of which 32% repeat another
+chunk's text exactly (copied files, shared boilerplate); 233 files at the cap hold 31%.
+
+| Change | Chunks embedded (14k folder) | Accuracy (team / OrgSmith / sample Hit@1) | Decision |
+|---|---|---|---|
+| Embed each repeated chunk text once (`ChromaIndex.embed`), all models | 84,725 → 57,714 | identical for Harrier 270M and bge-small; stop + resume gives identical vectors | **keep** |
+| Cap 50 instead of 100 (w_kw 0.25) | 57,714 → 44,795 | 0.633 → 0.636 / 0.621 = / 0.861 = | **keep** for Harrier 270M |
+| Spreadsheets (csv/tsv/xlsx) capped at 10 | 44,795 → 38,539 | within 1 pt (w_kw 1) | not adopted: test-set spreadsheets are tiny (removed 95 chunks), so untested on big CSVs |
+
+Total: 84,725 → 44,795 chunks (−47%), roughly 11 → 6 min of embedding on the M5 Pro GPU (~130 chunks/s) and
+47 → 25 min on its CPU (~30 chunks/s); estimates from chunk counts, since the timed runs shared the GPU with other
+jobs. The repeated-text check costs ~4 ms per 85,000 chunks, so folders without copies lose nothing.
+`api_eval --max-chunks N` overrides the cap.
+
+## Notes
+- The cap's cost shows up in the 24 team queries aimed at a file over 100 chunks: Hit@1 0.917 → 0.833 (2 queries).
+  A query for a detail deep inside a textbook can miss; the file-level queries we have mostly don't.
+- A capped file keeps its full chunk count (`IndexedFile.n_chunks`) for the size penalty.
+- Parth's ~90 min with Qwen on a GPU isn't explained by this Mac (about 10 min). Running
+  `python -m evaluation.index_bench --models Qwen/Qwen3-Embedding-0.6B --limit-chunks 2000` on his machine will show
+  which stage is slow.
+
+# Models inside the app's search (Nov 12, 2026)
+
+`python -m evaluation.api_eval` runs each model in `refinder/models.py` through `evaluation/database.py` exactly as
+the app does: BM25 + filename/folder bonus + exact-phrase bonus + meaning ranking, fused by rank, with each model's
+own chunk budget, and the whole-file vector + gte reranker for the Harrier models. Exact-duplicate files count as
+hits, as in `evaluation.custom` (the app ranks two identical copies one after the other). Mac GPU (MPS).
+
+| Model (chunks per file) | Team Hit@1 / @5 | OrgSmith | Sample | Team embedding | Search p50 |
+|---|---|---|---|---|---|
+| bge-small (20, head) | 0.552 / 0.776 | 0.609 / 0.926 | 0.878 / 0.974 | 7 s | 17 ms |
+| MiniLM (20, head) | 0.555 / 0.776 | 0.630 / 0.936 | 0.887 / 0.974 | 17 s | 25 ms |
+| **Harrier 270M (100, even) + file vector + reranker** | **0.600 / 0.788** | 0.623 / 0.928 | 0.870 / 0.974 | 54 s | 406 ms |
+| Harrier 0.6B (100, even) + file vector + reranker | 0.614 / 0.808 | 0.625 / 0.931 | 0.887 / 0.974 | 117 s | 423 ms |
+
+## What the app's fusion does to each model (same indexes, only the weights changed)
+| Change to the fusion | bge-small team / OrgSmith / sample | Harrier 270M | Harrier 0.6B |
+|---|---|---|---|
+| as shipped (name 0.05, phrase 0.03, BM25 1, meaning 1) | 0.552 / 0.609 / 0.878 | 0.600 / 0.623 / 0.870 | 0.614 / 0.625 / 0.887 |
+| no filename/folder bonus | 0.509 / 0.783 / 0.852 | 0.577 / 0.816 / 0.843 | 0.586 / 0.833 / 0.861 |
+| meaning ranking only | 0.491 / 0.754 / 0.878 | 0.614 / 0.785 / 0.904 | 0.664 / 0.816 / 0.939 |
+| BM25 weight 0.25 | 0.567 / 0.613 / 0.887 | 0.635 / 0.621 / 0.861 | 0.645 / 0.616 / 0.896 |
+| BM25 only | 0.405 / 0.776 / 0.783 | | |
+
+- The filename/folder bonus costs OrgSmith 16–21 points for every model (its questions share words with folder
+  names, so whole folders get the same boost) and gains the team corpus 2–4 points. Parth tuned it on filename
+  and exact-phrase queries, which these test sets don't have, so it may still be right for real users: needs a
+  team decision, not changed here.
+- Harrier's own meaning ranking is the best single signal on the team corpus and sample; mixed with BM25 at equal
+  weight it loses 1–5 points there. A per-model fusion weight (in `ModelSpec`) would let Harrier keep it.
+- The app's Harrier meaning ranking (0.614 / 0.785 / 0.904) is below the benchmark's (0.648 / 0.823 / 0.957):
+  the app scores only files near the top 400 chunks and 100 file vectors, while the benchmark scores every file.
+- Search: the Harrier reranker adds ~0.4 s per query on the Mac GPU; CPU not measured yet.
+
+## Per-model BM25 weight (Nov 12, 2026)
+`ModelSpec.w_kw` sets BM25's weight against the meaning ranking (weight 1); filename and phrase bonuses unchanged.
+`python -m evaluation.api_eval --models harrier-270m --w-kw 1 0.5 0.25 0.1 0` (one index, five fusions, Mac GPU):
+
+| Harrier 270M, w_kw | Team Hit@1 / @5 | OrgSmith | Sample |
+|---|---|---|---|
+| 1 (old) | 0.598 / 0.789 | 0.623 / 0.928 | 0.870 / 0.974 |
+| 0.5 | 0.611 / 0.806 | 0.623 / 0.931 | 0.861 / 0.974 |
+| **0.25 (shipped)** | **0.633 / 0.820** | 0.621 / 0.926 | 0.861 / 0.983 |
+| 0.1 | 0.618 / 0.842 | 0.618 / 0.924 | 0.861 / 1.000 |
+| 0 (meaning only + bonuses) | 0.624 / 0.841 | 0.616 / 0.919 | 0.861 / 1.000 |
+
+Rule: best team Hit@1 losing at most 1 point on OrgSmith and 1 sample query. 0.25 passes (+23 team queries).
+Keywords still help a little: 0 is below 0.25 on every set. Only Harrier 270M was swept; Harrier 0.6B, bge-small
+and MiniLM keep 1. (w_kw 1 gives 0.598 here vs 0.600 above: run-to-run GPU noise.) Idea from scry
+(github.com/xxx12e/scry), which weights meaning 0.7 / keywords 0.3.
+
+# Fast models with the search extras (Nov 12, 2026)
+
+Question: can a small model index much faster than Harrier 270M and stay as accurate? `api_eval --extras` gives any
+model Harrier's search extras (whole-file vector + size penalty + gte reranker fused by rank); every model was swept
+over BM25 weights 1 / 0.5 / 0.25 / 0.1 / 0, through the app's real search, 20 chunks per file (first half + spread)
+unless noted. Rule: team Hit@1 >= 0.606 (at most 3 points under Harrier, agreed with Andrew), OrgSmith and sample at
+most 1 point under Harrier, indexing at least 3x faster.
+
+| Model (params) + extras, best weight | Team | OrgSmith | Sample | GPU chunks/s | CPU chunks/s | Result |
+|---|---|---|---|---|---|---|
+| Harrier 270M, 50/file, 0.25 (before) | 0.636 | 0.621 | 0.861 | 90 | 22 (ONNX) | baseline |
+| **MongoDB/mdbr-leaf-ir (23M), 0.25** | **0.653** | **0.623** | **0.870** | **750** | **187** | **pass: better on all three, ~8x faster** |
+| Snowflake/snowflake-arctic-embed-s (33M), 0.5 | 0.627 | 0.632 | 0.878 | 434 | 95 | pass |
+| ibm-granite/granite-embedding-small-english-r2 (47M), 0.5 | 0.617 | 0.609 | 0.870 | — | — | borderline (OrgSmith −1.2) |
+| bge-small (33M), 0.1 | 0.594 | 0.601 | 0.887 | — | — | fail |
+| MiniLM (22M), 0.25 | 0.598 | 0.613 | 0.878 | — | — | fail (team) |
+| potion-retrieval-32M (static), 1 | 0.555 | 0.625 | 0.896 | — | — | fail (team) |
+
+- mdbr-leaf-ir passes at every BM25 weight (team 0.642–0.655), so the choice of 0.25 isn't what makes it win.
+- Speeds: `index_bench --limit-chunks 2000`, M5 Pro, nothing else running. mdbr-leaf-ir has a Dense projection, so
+  it runs on PyTorch on CPU (the ONNX path only reproduces pooling); 187 chunks/s is without ONNX.
+- On Andrew's 14k-file Downloads folder: ~31,600 chunks to embed (20/file, repeated text once) vs 44,795 for
+  Harrier, so about 40 s vs 8 min on the GPU and 3 min vs 35 min on the CPU (estimates from chunk counts).
+- Search through `/search` (sample corpus, GPU, reranker and sentence snippets included): 0.36–0.49 s.
+- `MongoDB/mdbr-leaf-ir-asym` was not tested: it encodes documents with the 109M teacher, so indexing gets slower.
+- Added to the registry as `leaf-ir` ("Fast + accurate"). The app's default model is unchanged.
+
+**Outside check (BEIR, Nov 13; model alone, best chunk per document, no app extras), nDCG@10:**
+
+| Model | SciFact | NFCorpus |
+|---|---|---|
+| mdbr-leaf-ir | 0.698 | 0.359 |
+| Harrier 270M | 0.716 | 0.365 |
+| bge-small | 0.725 | 0.345 |
+| BM25 | 0.686 | 0.321 |
+
+With the app's reranker (gte, top 30, fused by rank; `beir --rerank Alibaba-NLP/gte-reranker-modernbert-base`):
+
+| Model + reranker | SciFact | NFCorpus |
+|---|---|---|
+| mdbr-leaf-ir | 0.749 | 0.380 |
+| Harrier 270M | 0.753 | 0.383 |
+
+On public data mdbr-leaf-ir is 1.8 / 0.6 points under Harrier 270M alone and 0.4 / 0.3 under it with the reranker,
+so "about as accurate", not better: its lead on our three sets (picked among 7 models on those same sets) is within
+selection noise. The ~8x indexing speed holds
+either way. Stronger check still open: fresh blind queries for files that have none (Next steps, item 2).
+
+## Chunk only what's kept (Nov 13, 2026)
+Before embedding, the app chunked every file whole and then kept 20-50 chunks per file: on Andrew's 14,224-file index,
+706,967 chunks made to keep ~46,000 (120 s with mdbr-leaf-ir's tokenizer, the "understanding 0%" wait).
+`Embedder.chunk_pieces_capped` chunks files up to 3x the cap exactly as before (13,800 of 14,224 files), and longer
+files only around the kept positions, estimated from length (`CHARS_PER_CHUNK = 450`); their chunk count for the
+size penalty is estimated too (median estimate/true 0.99 for mdbr-leaf-ir, 0.85 for Harrier).
+
+| Model | Chunking, 14k index | Team | OrgSmith | Sample (Hit@1, before → after) |
+|---|---|---|---|---|
+| mdbr-leaf-ir | 120 s → 8 s | 0.653 → 0.652 | 0.623 = | 0.870 = |
+| Harrier 270M | 89 s → 10 s | 0.636 → 0.633 | 0.621 = | 0.861 = |
+| bge-small | — | 0.552 → 0.548 | 0.609 = | 0.878 = |
+
+Kept (rule: no set drops more than 1 point). Stop + resume still gives identical vectors. Chunking on 4 threads
+(own tokenizer copy each) gave 8.3 → 6.9 s, and 4-8 worker processes were slower than one (start-up), so neither
+was kept: the tokenizer already uses several cores.
+
+## Keyword index: each distinct text once (Nov 13, 2026)
+`_set_keyword` tokenized, stemmed and word-counted every copy of a duplicated file again (32% of the characters of
+Andrew's 14k-file index are in copies), and counted words in a second pass over the phrase strings. It now does each
+distinct text once and gives copies the same result. Output is identical (vocab, phrase strings, word counts in the
+same order, filter tables, BM25 scores for 50 queries; mdbr-leaf-ir Hit@1 0.652 / 0.623 / 0.870 unchanged).
+Time on the 14k index: 12.3 -> 9.8 s (3 runs each). Runs on every Replace all, Add folder and backend start.

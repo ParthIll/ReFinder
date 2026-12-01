@@ -93,3 +93,4 @@ tr.passage-hit td{background:rgba(255,200,0,.28)}
 .embed-progress-sub{font-size:10px;color:var(--muted);margin-top:6px;line-height:1.35}
 .sidebar-collapsed .embed-progress{display:none}
 @media (prefers-reduced-motion: reduce){.top-progress.indeterminate>div{animation:none;width:100%;opacity:.5}.top-progress>div,.progress-fill{transition:none}}
+.model-setting{margin-top:20px}.settings .model-description{margin-top:8px;font-size:12px}

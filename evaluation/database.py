@@ -16,6 +16,10 @@ questions plus generated filename / filename-with-typo / exact-phrase queries.
 
 This is the setup that indexed fastest at equal or better accuracy in the benchmark (evaluation/custom.py with
 --max-chunks 20 --hybrid): ~15x less embedding than embedding every chunk.
+
+The embedding model is chosen per index (refinder/models.py). Each model brings its own chunk budget, and models
+with `file_vector` / `reranker` set (Harrier) replace the plain best-chunk ranking above with their own meaning
+ranking: best chunk + whole-file vector - giant-file penalty, then a cross-encoder over the top chunks, fused by rank.
 """
 
 from __future__ import annotations
@@ -40,6 +44,8 @@ import Stemmer
 from bm25s.stopwords import STOPWORDS_EN
 from chromadb.config import Settings
 from rapidfuzz import fuzz, process
+
+from refinder import models
 
 if TYPE_CHECKING:
     from evaluation.query_meta import QueryMeta
@@ -117,12 +123,13 @@ class Filters:
         return any(v not in (None, "", set()) for v in vars(self).values())
 
 COLLECTION_NAME = "refinder"
+FILES_COLLECTION = "refinder_files"  # one whole-file mean vector per file, for models with file_vector
 # The desktop app passes a per-user data folder; running from the repo keeps the index in evaluation/chroma_db.
 DEFAULT_PERSIST_DIR = (Path(os.environ["REFINDER_DATA_DIR"]) / "chroma_db" if os.environ.get("REFINDER_DATA_DIR")
                        else Path(__file__).resolve().parent / "chroma_db")
 MANIFEST_NAME = "manifest.json"
-EMBED_BATCH = 256  # chunks per encode + Chroma add; also how often embedding checks for cancellation
-MAX_CHUNKS_PER_FILE = 20  # long files: first 10 chunks + 10 spread over the rest; BM25 still sees the full text
+EMBED_BATCH = 256  # chunks per encode + Chroma add; also how often embedding checks for cancellation# Chunks embedded per file come from the model's spec (refinder/models.py; bge-small: first 10 + 10 spread over the
+# rest). BM25 always sees the full text.
 RRF_K = 60  # reciprocal rank fusion constant; a file scores sum(1 / (RRF_K + rank)) over the lists it appears in
 DENSE_CANDIDATES = 400  # nearest chunks fetched from Chroma per query
 SNIPPET_CHARS = 300
@@ -148,6 +155,12 @@ MLT_TERMS = 15  # distinctive words of a file used for keyword-based "more like 
 FUZZY_MIN_LEN = 4  # shorter words only match exactly ("tax" must not fuzzy-match "tex")
 FUZZY_CUTOFF = 85  # rapidfuzz ratio, 0-100
 PHRASE_CANDIDATES = 300  # files (by BM25) checked for an exact phrase
+# Meaning ranking for models with file_vector / reranker (evaluation/ITERATIONS.md: best Harrier setup).
+W_FILE_VECTOR = 1.0  # weight of cos(query, file's mean chunk vector), added to its best chunk's cosine
+SIZE_RATIO = 10  # files with more than this x the median chunk count count as giant ...
+SIZE_PENALTY = 0.02  # ... and lose this x log(how far over) from their score
+FILE_CANDIDATES = 100  # files fetched by whole-file vector, besides those of the nearest chunks
+RERANK_DEPTH = 30  # nearest chunks the cross-encoder re-scores
 _WORD = re.compile(r"[a-z0-9]+")
 _STOP = set(STOPWORDS_EN)
 
@@ -165,6 +178,25 @@ def _name_words(path: str) -> tuple[list[str], list[str]]:
     return both(p.stem), [w for part in p.parent.parts for w in both(part)]
 
 
+def _where(allowed: np.ndarray | None) -> dict | None:
+    """Chroma filter for the files a search may return: None = all files, {} = none of them."""
+    if allowed is None:
+        return None
+    ids = np.flatnonzero(allowed).tolist()
+    return {"doc_id": {"$in": ids}} if ids else {}
+
+
+def _tied_ranks(order: list[int], score: dict[int, float]) -> dict[int, int]:
+    """1-based rank of each id in `order` (sorted best first); equal scores share the best rank, so exact duplicate
+    files stay tied after rank fusion."""
+    ranks, prev, rank = {}, None, 0
+    for i, d in enumerate(order, 1):
+        if score[d] != prev:
+            rank, prev = i, score[d]
+        ranks[d] = rank
+    return ranks
+
+
 class Cancelled(Exception):
     """A newer index replaced the one being embedded."""
 
@@ -180,6 +212,11 @@ class ChromaIndex:
         )
         self.collection = self.client.get_or_create_collection(
             name=COLLECTION_NAME, embedding_function=None, metadata={"hnsw:space": "cosine"})
+        self.files = self.client.get_or_create_collection(
+            name=FILES_COLLECTION, embedding_function=None, metadata={"hnsw:space": "cosine"})
+        self._median_chunks: tuple[int, float] = (-1, 1.0)  # (files counted, median chunks per file)
+        self._rerankers: dict[str, Any] = {}
+        self.rerank_lock = threading.Lock()
         self.stemmer = Stemmer.Stemmer("english")
         self.lock = threading.Lock()  # guards swapping the index; searches read a consistent snapshot
         self.generation = 0  # bumped by every build_keyword, so a stale background embed can stop
@@ -201,6 +238,16 @@ class ChromaIndex:
 
     def model_name(self) -> str | None:
         return self.manifest.get("model_name") if self.manifest else None
+
+    def model_key(self) -> str | None:
+        """Registry key of the index's model (older manifests stored only the Hugging Face id)."""
+        if not self.manifest:
+            return None
+        spec = models.MODELS.get(self.manifest.get("model_key")) or models.by_name(self.manifest.get("model_name"))
+        return spec.key if spec else None
+
+    def spec(self) -> models.ModelSpec:
+        return models.get(self.model_key())
 
     def embedding_complete(self) -> bool:
         return bool(self.manifest and self.embedded_docs >= len(self.manifest["paths"]))
@@ -271,7 +318,16 @@ class ChromaIndex:
         alive = np.ones(n, dtype=bool)
         alive[manifest.get("deleted", [])] = False
         texts = ["\n\n".join(ps) for ps in manifest["pieces"]]  # deleted files keep an empty slot
-        tokenized = self._tokenize(texts)
+        # Copied files share one text (32% of the characters of a 14k-file home folder): tokenize and count each
+        # distinct text once and give every copy the same result. The index is identical, built faster.
+        uniq = list(dict.fromkeys(texts))
+        where = {t: i for i, t in enumerate(uniq)}
+        idx = [where[t] for t in texts]
+        tok = self._tokenize(uniq)
+        tokenized = bm25s.tokenization.Tokenized(ids=[tok.ids[i] for i in idx], vocab=tok.vocab)
+        uniq_words = [_words(t) for t in uniq]
+        flat_u = [" ".join(ws) for ws in uniq_words]
+        copies = Counter(idx)
         bm25 = bm25s.BM25()
         bm25.index(tokenized, show_progress=False)
         roots = manifest["roots"]
@@ -283,7 +339,7 @@ class ChromaIndex:
             "file_words": [set(f) for f, _ in names],
             "folder_words": [set(d) for _, d in names],
             "name_vocab": sorted({w for f, d in names for w in f + d}),
-            "flat": [" ".join(_words(t)) for t in texts],  # for exact-phrase checks
+            "flat": [flat_u[i] for i in idx],  # for exact-phrase checks
         }
         # Dates and sizes are read fresh (cheap: a few ms per thousand files) rather than stored in the manifest.
         meta = np.array([file_meta(p) if alive[i] else (0.0, 0.0, 0) for i, p in enumerate(manifest["paths"])],
@@ -292,7 +348,10 @@ class ChromaIndex:
         keyword["type"] = np.array([file_type(p) for p in manifest["paths"]])
         keyword["folder"] = [str(Path(p).parent).lower() for p in manifest["paths"]]
         # Unstemmed words in file text with their counts, for "Did you mean" suggestions.
-        freq = Counter(w for f in keyword["flat"] for w in f.split() if len(w) >= 3 and not w.isdigit())
+        freq = Counter()
+        for i, ws in enumerate(uniq_words):
+            for w, n in Counter(w for w in ws if len(w) >= 3 and not w.isdigit()).items():
+                freq[w] += n * copies[i]
         keyword["word_freq"] = freq
         keyword["words"] = list(freq)
         keyword["alive"] = alive
@@ -301,24 +360,42 @@ class ChromaIndex:
         with self.lock:
             self.manifest, self.texts, self.bm25, self.keyword = manifest, texts, bm25, keyword
 
-    def replace(self, root: Path, paths: list[str], pieces: list[list[str]], model_name: str,
-                whole: bool = False) -> int:
-        """Stage 1: replace the whole index with a keyword-only one over these files (absolute paths) from one
-        folder. Returns the new generation."""
-        with self.lock:
-            self.generation += 1
-            generation = self.generation
+    def _reset_vectors(self, spec: models.ModelSpec) -> int:
+        """Drop every vector (chunks and whole-file) and stop any running embed. Call with self.lock held."""
+        self.generation += 1
+        for name in (COLLECTION_NAME, FILES_COLLECTION):
             try:
-                self.client.delete_collection(COLLECTION_NAME)
+                self.client.delete_collection(name)
             except Exception:
                 pass
-            self.collection = self.client.get_or_create_collection(
-                name=COLLECTION_NAME, embedding_function=None,
-                metadata={"hnsw:space": "cosine", "model_name": model_name})
-            self.embedded_chunks = self.total_chunks = self.embedded_docs = 0
+        meta = {"hnsw:space": "cosine", "model_name": spec.name}
+        self.collection = self.client.get_or_create_collection(name=COLLECTION_NAME, embedding_function=None,
+                                                               metadata=meta)
+        self.files = self.client.get_or_create_collection(name=FILES_COLLECTION, embedding_function=None,
+                                                          metadata=meta)
+        self.embedded_chunks = self.total_chunks = self.embedded_docs = 0
+        return self.generation
+
+    def replace(self, root: Path, paths: list[str], pieces: list[list[str]], model_key: str,
+                whole: bool = False) -> int:
+        """Stage 1: replace the whole index with a keyword-only one over these files (absolute paths) from one
+        folder, to be embedded with model `model_key`. Returns the new generation."""
+        spec = models.get(model_key)
+        with self.lock:
+            generation = self._reset_vectors(spec)
         self._set_keyword({"roots": [str(root)], "whole": [whole], "root_of": [0] * len(paths),
-                           "model_name": model_name, "paths": paths, "pieces": pieces,
+                           "model_name": spec.name, "model_key": spec.key, "paths": paths, "pieces": pieces,
                            "stamps": [list(_stamp(p)) for p in paths], "deleted": []})
+        self._write_manifest()
+        return generation
+
+    def set_model(self, model_key: str) -> int:
+        """Switch the index to another embedding model: keyword search and extracted text stay, every vector is
+        dropped so `embed` redoes them with the new model. Returns the new generation."""
+        spec = models.get(model_key)
+        with self.lock:
+            generation = self._reset_vectors(spec)
+            self.manifest = {**self.manifest, "model_name": spec.name, "model_key": spec.key}
         self._write_manifest()
         return generation
 
@@ -361,6 +438,7 @@ class ChromaIndex:
             generation = self.generation
             if removed:
                 self.collection.delete(where={"doc_id": {"$in": removed}})
+                self.files.delete(where={"doc_id": {"$in": removed}})  # whole-file vectors (file_vector models)
                 self.embedded_chunks = self.count()
         pieces = list(old["pieces"])
         for i in removed:
@@ -398,12 +476,15 @@ class ChromaIndex:
         """Forget everything: no folders, no vectors."""
         with self.lock:
             self.generation += 1
-            try:
-                self.client.delete_collection(COLLECTION_NAME)
-            except Exception:
-                pass
+            for name in (COLLECTION_NAME, FILES_COLLECTION):
+                try:
+                    self.client.delete_collection(name)
+                except Exception:
+                    pass
             self.collection = self.client.get_or_create_collection(
                 name=COLLECTION_NAME, embedding_function=None, metadata={"hnsw:space": "cosine"})
+            self.files = self.client.get_or_create_collection(
+                name=FILES_COLLECTION, embedding_function=None, metadata={"hnsw:space": "cosine"})
             self.manifest, self.texts, self.bm25, self.keyword = None, [], None, {}
             self.embedded_chunks = self.total_chunks = self.embedded_docs = 0
         self.manifest_path.unlink(missing_ok=True)
@@ -412,32 +493,48 @@ class ChromaIndex:
               on_progress: Callable[[int, int], None] | None = None) -> None:
         """Stage 2: embed capped paragraph chunks of files not embedded yet (ids >= embedded_docs) into Chroma.
         Raises Cancelled if the index changed meanwhile. `model_lock` serializes model use with query encoding."""
-        from evaluation.common import chunk_corpus
-
+        spec = self.spec()
         first = self.embedded_docs
         with self.lock:  # drop chunks of a file that was half done when a previous embed stopped
             self.collection.delete(where={"doc_id": {"$gte": first}})
+            self.files.delete(where={"doc_id": {"$gte": first}})
             done_chunks = self.count()
-        pieces = self.manifest["pieces"][first:]
-        texts = self.texts[first:]
-        chunk_texts, owner, _ = chunk_corpus(embedder, texts, pieces, "paragraph", max_chunks=MAX_CHUNKS_PER_FILE)
-        owner = np.asarray(owner, dtype=int) + first
+        # Each file's kept chunks, and its full chunk count (for the size penalty; estimated for long files).
+        chunk_texts, owner, n_full = [], [], {}
+        for d, ps in enumerate(self.manifest["pieces"][first:], start=first):
+            kept, n_full[d] = embedder.chunk_pieces_capped(ps, spec.max_chunks, spec.sampling)
+            chunk_texts += [c.text for c in kept]
+            owner += [d] * len(kept)
+        owner = np.asarray(owner, dtype=int)
+        sums: dict[int, np.ndarray] = {}  # running sum of each file's chunk vectors (file_vector models)
         ordinal = np.zeros(len(owner), dtype=int)  # chunk position within its file (after capping)
         for i in range(1, len(owner)):
             ordinal[i] = ordinal[i - 1] + 1 if owner[i] == owner[i - 1] else 0
         n_docs = len(self.manifest["paths"])
         self.embedded_chunks, self.total_chunks = done_chunks, done_chunks + len(chunk_texts)
         paths = self.manifest["paths"]
+        # Copied files and shared boilerplate repeat chunk texts (32% of a 14k-file Downloads folder): embed each
+        # once and reuse its vector. Only repeated texts are kept in memory.
+        repeated = {t for t, c in Counter(chunk_texts).items() if c > 1}
+        seen: dict[str, np.ndarray] = {}
         for start in range(0, len(chunk_texts), EMBED_BATCH):
             if generation != self.generation:
                 raise Cancelled
             batch = chunk_texts[start:start + EMBED_BATCH]
+            new = list(dict.fromkeys(t for t in batch if t not in seen))
             with model_lock:
-                vecs = embedder.encode(batch, batch_size=64)
+                fresh = dict(zip(new, embedder.encode(new, batch_size=64))) if new else {}
+            vecs = np.stack([fresh[t] if t in fresh else seen[t] for t in batch])
+            seen.update((t, v) for t, v in fresh.items() if t in repeated)
             end = start + len(batch)
+            if spec.file_vector:
+                for i, v in zip(owner[start:end], vecs):
+                    sums[int(i)] = sums[int(i)] + v if int(i) in sums else v.astype(np.float64)
             with self.lock:
                 if generation != self.generation:
                     raise Cancelled
+                if spec.file_vector:  # files whose last chunk is in this batch are complete
+                    self._add_file_vectors(sums, n_full, below=int(owner[end]) if end < len(owner) else n_docs)
                 self.collection.add(
                     ids=[f"{owner[i]}:{ordinal[i]}" for i in range(start, end)],
                     embeddings=vecs,
@@ -455,6 +552,16 @@ class ChromaIndex:
                 raise Cancelled
             self.embedded_docs = n_docs
             self._write_manifest()
+
+    def _add_file_vectors(self, sums: dict[int, np.ndarray], n_full: dict[int, int], below: int) -> None:
+        """Store the normalized mean vector of every finished file (doc id < below) and forget its running sum."""
+        done = sorted(d for d in sums if d < below)
+        if not done:
+            return
+        vecs = np.stack([sums.pop(d) for d in done])
+        vecs /= np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
+        self.files.add(ids=[str(d) for d in done], embeddings=vecs.astype(np.float32),
+                       metadatas=[{"doc_id": d, "n_chunks": n_full[d]} for d in done])
 
     def file_text(self, path: str) -> str | None:
         i = self.path_id(path)
@@ -547,19 +654,17 @@ class ChromaIndex:
         flat = self.keyword["flat"]
         return {f for f in candidates if all(p in flat[f] for p in phrases)}
 
-    def _dense_ranking(self, query_vec: np.ndarray | None,
-                       allowed: np.ndarray | None = None) -> list[tuple[int, str, int]]:
+    def _dense_ranking(self, query_vec: np.ndarray | None, allowed: np.ndarray | None = None,
+                       query: str = "") -> list[tuple[int, str, int]]:
         """(doc_id, chunk text, chunk index) of each file's best chunk, best file first. With `allowed` (a file
         mask), only those files' chunks are searched, so a narrow filter still gets meaning-based matches."""
+        spec = self.spec()
+        if spec.file_vector or spec.reranker:
+            return self._dense_ranking_plus(spec, query, query_vec, allowed)
         n = self.count()
-        if query_vec is None or n == 0:
+        where = _where(allowed)
+        if query_vec is None or n == 0 or where == {}:
             return []
-        where = None
-        if allowed is not None:
-            ids = np.flatnonzero(allowed).tolist()
-            if not ids:
-                return []
-            where = {"doc_id": {"$in": ids}}
         raw = self.collection.query(query_embeddings=[np.asarray(query_vec, dtype=np.float32)],
                                     n_results=min(n, DENSE_CANDIDATES), where=where,
                                     include=["documents", "metadatas"])
@@ -569,6 +674,63 @@ class ChromaIndex:
                 seen.add(meta["doc_id"])
                 best.append((int(meta["doc_id"]), doc or "", int(meta["chunk_index"])))
         return best
+
+    def _dense_ranking_plus(self, spec: models.ModelSpec, query: str, query_vec: np.ndarray | None,
+                            allowed: np.ndarray | None) -> list[tuple[int, str, int]]:
+        """Meaning ranking for models with file_vector / reranker. Files found only by their whole-file vector come
+        back with empty chunk text (search then shows a keyword snippet for them)."""
+        n = self.count()
+        where = _where(allowed)
+        if query_vec is None or n == 0 or where == {}:
+            return []
+        q = np.asarray(query_vec, dtype=np.float32)
+        raw = self.collection.query(query_embeddings=[q], n_results=min(n, DENSE_CANDIDATES), where=where,
+                                    include=["documents", "metadatas", "distances"])
+        nearest = [(int(m["doc_id"]), d or "", int(m["chunk_index"]), 1.0 - float(dist))
+                   for d, m, dist in zip(raw["documents"][0], raw["metadatas"][0], raw["distances"][0]) if m]
+        best: dict[int, tuple[str, int, float]] = {}
+        for doc, text, ci, sim in nearest:  # sorted by distance, so the first chunk seen is the file's best
+            best.setdefault(doc, (text, ci, sim))
+        score = {doc: sim for doc, (_, _, sim) in best.items()}
+        if spec.file_vector and self.files.count():
+            floor = min(score.values()) if score else 0.0  # best-chunk score for files whose chunks weren't fetched
+            near_files = self.files.query(query_embeddings=[q], n_results=min(self.files.count(), FILE_CANDIDATES),
+                                          where=where, include=["metadatas"])
+            cand = set(best) | {int(m["doc_id"]) for m in near_files["metadatas"][0] if m}
+            got = self.files.get(ids=[str(d) for d in cand], include=["embeddings", "metadatas"])
+            median = self._median_chunk_count()
+            for emb, meta in zip(got["embeddings"], got["metadatas"]):
+                doc = int(meta["doc_id"])
+                excess = max(np.log(meta["n_chunks"] / (SIZE_RATIO * median)), 0.0)
+                score[doc] = score.get(doc, floor) + W_FILE_VECTOR * float(np.dot(q, emb)) - SIZE_PENALTY * excess
+        order = sorted(score, key=lambda d: -score[d])
+        if spec.reranker and query and nearest:
+            top = nearest[:RERANK_DEPTH]
+            with self.rerank_lock:
+                if spec.reranker not in self._rerankers:
+                    from sentence_transformers import CrossEncoder
+
+                    from refinder.embedder import pick_device
+
+                    self._rerankers[spec.reranker] = CrossEncoder(spec.reranker, device=pick_device())
+                ce = self._rerankers[spec.reranker].predict([(query, text) for _, text, _, _ in top],
+                                                            show_progress_bar=False)
+            ce_best: dict[int, float] = {}
+            for (doc, _, _, _), s in zip(top, np.asarray(ce, dtype=float)):
+                ce_best[doc] = max(ce_best.get(doc, -np.inf), s)
+            fused = {d: 1.0 / (RRF_K + r) for d, r in _tied_ranks(order, score).items()}
+            for d, r in _tied_ranks(sorted(ce_best, key=lambda d: -ce_best[d]), ce_best).items():
+                fused[d] += 1.0 / (RRF_K + r)
+            order = sorted(fused, key=lambda d: -fused[d])
+        return [(d, best[d][0], best[d][1]) if d in best else (d, "", -1) for d in order]
+
+    def _median_chunk_count(self) -> float:
+        """Median real chunk count per file, over files with a whole-file vector (cached until that count changes)."""
+        n = self.files.count()
+        if self._median_chunks[0] != n:
+            counts = [m["n_chunks"] for m in self.files.get(include=["metadatas"])["metadatas"]]
+            self._median_chunks = (n, float(np.median(counts)) if counts else 1.0)
+        return max(self._median_chunks[1], 1.0)
 
     def signals(self, query: str, query_vec: np.ndarray | None, allowed: np.ndarray | None = None) -> dict[str, Any]:
         """Everything ranking needs for one query (split out so evaluation can try other weights)."""
@@ -580,7 +742,7 @@ class ChromaIndex:
             "tokens": tokens,
             "name": self._name_scores(words),
             "phrase": self._phrase_hits(query, keyword[:PHRASE_CANDIDATES]),
-            "dense": self._dense_ranking(query_vec, allowed),
+            "dense": self._dense_ranking(query_vec, allowed, query),
         }
 
     @staticmethod
@@ -717,7 +879,8 @@ class ChromaIndex:
             for rank, (g, text, ci) in enumerate(
                     (d for d in self._dense_ranking(v, allowed if mask is not None else None) if d[0] != f), 1):
                 score[g] += 1.0 / (RRF_K + rank)
-                dense_hit[g] = (text, ci)
+                if text:  # files found only by their whole-file vector have no chunk text: keyword snippet instead
+                    dense_hit[g] = (text, ci)
         # Keyword side: the file's words that are frequent in it but rare elsewhere.
         stems = self._tokenize([self.texts[f]], ids=False)[0]
         counts = Counter(t for t in stems if t in self.bm25.vocab_dict and len(t) > 2)
@@ -752,7 +915,8 @@ class ChromaIndex:
             return []
         mask = self.filter_mask(filters)
         sig = self.signals(query, query_vec, mask)
-        score = self.fuse(sig, len(self.manifest["paths"]))
+        w_kw = self.spec().w_kw
+        score = self.fuse(sig, len(self.manifest["paths"]), w_kw=w_kw)
         score[~(self.keyword["alive"] if mask is None else mask)] = 0
         if meta is not None and meta.active():
             relevant = score > 0
@@ -767,10 +931,10 @@ class ChromaIndex:
                 age_days = np.maximum(0.0, (time.time() - self.keyword["modified"]) / 86400.0)
                 score[close] += W_RECENT * np.exp(-age_days[close] / RECENT_DAYS)
         top = [int(f) for f in np.argsort(-score, kind="stable")[:k] if score[f] > 0]
-        best_possible = W_NAME + (W_KW + W_DENSE) / (RRF_K + 1)
+        best_possible = W_NAME + (w_kw + W_DENSE) / (RRF_K + 1)
         if meta is not None and meta.active():
             best_possible += W_META_TYPE * bool(meta.types) + W_META_DATE * (meta.after is not None or meta.before is not None)
-        dense_hit = {f: (text, ci) for f, text, ci in sig["dense"]}
+        dense_hit = {f: (text, ci) for f, text, ci in sig["dense"] if text}
         phrase = " ".join(_words(query))
         results = []
         for f in top:

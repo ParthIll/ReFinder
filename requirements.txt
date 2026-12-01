@@ -17,3 +17,5 @@ fonttools
 chromadb
 rapidfuzz
 watchdog
+onnx
+onnxruntime
