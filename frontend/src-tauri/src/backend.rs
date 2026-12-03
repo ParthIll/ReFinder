@@ -81,6 +81,9 @@ pub fn start(app: &AppHandle) {
             .current_dir(&repo);
         c
     };
+    // Its own process group, so stop() can also end the worker processes it starts to read files.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     cmd.env("REFINDER_PARENT_PID", std::process::id().to_string()).env("REFINDER_PORT", PORT.to_string());
     match log_file(app) {
         Some((out, err)) => { cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err)); }
@@ -98,6 +101,10 @@ pub fn start(app: &AppHandle) {
 /// Stops the backend this app started (a backend that was already running is left alone).
 pub fn stop(app: &AppHandle) {
     if let Some(mut child) = app.state::<Backend>().0.lock().unwrap().take() {
+        #[cfg(unix)]
+        let _ = Command::new("/bin/kill").args(["-KILL", "--", &format!("-{}", child.id())]).status();
+        #[cfg(windows)]
+        let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &child.id().to_string()]).status();
         let _ = child.kill();
         let _ = child.wait();
     }
