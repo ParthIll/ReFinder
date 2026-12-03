@@ -48,6 +48,7 @@ import random
 import sys
 import time
 from collections import Counter, defaultdict
+from collections.abc import Callable
 from pathlib import Path
 
 import bm25s
@@ -65,7 +66,9 @@ LATENCY_RUNS = 200
 
 # ---------------------------------------------------------------- data
 
-EXTRACT_CACHE = CACHE_DIR.parent / "extract"
+# The desktop app passes a per-user data folder; its own code folder may be read-only.
+EXTRACT_CACHE = (Path(os.environ["REFINDER_DATA_DIR"]) / "extract_cache" if os.environ.get("REFINDER_DATA_DIR")
+                 else CACHE_DIR.parent / "extract")
 
 
 def extract_cached(p: Path, use_cache: bool) -> list[Piece]:
@@ -74,10 +77,18 @@ def extract_cached(p: Path, use_cache: bool) -> list[Piece]:
     key = hashlib.sha256(f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:24]
     cache = EXTRACT_CACHE / f"{key}.pkl"
     if use_cache and cache.exists():
-        return pickle.loads(cache.read_bytes())
+        try:
+            return pickle.loads(cache.read_bytes())
+        except Exception:  # damaged entry: read the file again
+            pass
     file_pieces = extract_pieces(p)
-    EXTRACT_CACHE.mkdir(parents=True, exist_ok=True)
-    cache.write_bytes(pickle.dumps(file_pieces))
+    try:  # the cache only saves time, so a full or read-only disk must not make the file fail
+        EXTRACT_CACHE.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(f".{os.getpid()}.tmp")  # write then rename: quitting midway leaves no half entry
+        tmp.write_bytes(pickle.dumps(file_pieces))
+        os.replace(tmp, cache)
+    except OSError:
+        pass
     return file_pieces
 
 
@@ -159,25 +170,38 @@ def list_files(root: Path, whole_computer: bool = False) -> list[Path]:
 
 def load_corpus(
     root: Path, exclude: set[Path] = frozenset(), use_cache: bool = True, workers: int = 1,
-    files: list[Path] | None = None,
+    files: list[Path] | None = None, on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[list[str], list[str], list[list[Piece]], dict]:
     """Returns (relative paths, texts, pieces, extraction stats) for every supported file under root.
 
     workers > 1 extracts files in parallel processes (parsing is CPU-bound and one file at a time otherwise).
+    on_progress(files read, bytes read) is called after each file.
     """
     paths, texts, pieces, skipped, empty, failed = [], [], [], Counter(), [], {}
     t0 = time.perf_counter()
     files = [p for p in (list_files(root) if files is None else files) if p.resolve() not in exclude]
     if workers > 1:
-        from concurrent.futures import ProcessPoolExecutor
+        from concurrent.futures import ProcessPoolExecutor, as_completed
 
         with ProcessPoolExecutor(workers) as pool:
             # Biggest files first so one huge PDF doesn't start last and leave the other workers idle.
             order = sorted(range(len(files)), key=lambda i: -_size(files[i]))
-            done = dict(zip(order, pool.map(_extract_one, [files[i] for i in order], [use_cache] * len(files))))
+            futures = {pool.submit(_extract_one, files[i], use_cache): i for i in order}
+            done, n_bytes = {}, 0
+            for n, future in enumerate(as_completed(futures), 1):
+                i = futures[future]
+                done[i] = future.result()
+                n_bytes += _size(files[i])
+                if on_progress:
+                    on_progress(n, n_bytes)
         results = [done[i] for i in range(len(files))]
     else:
-        results = [_extract_one(p, use_cache) for p in files]
+        results, n_bytes = [], 0
+        for n, p in enumerate(files, 1):
+            results.append(_extract_one(p, use_cache))
+            n_bytes += _size(p)
+            if on_progress:
+                on_progress(n, n_bytes)
     for p, (status, result) in zip(files, results):
         rel = p.relative_to(root).as_posix()
         if status == "unsupported":

@@ -8,7 +8,7 @@ rankings (see evaluation/database.py), so results improve while embedding runs.
 import logging
 import os
 import re
-import sys
+import signal
 import threading
 import time
 from pathlib import Path
@@ -26,8 +26,8 @@ from evaluation.watcher import FolderWatcher
 MODEL_NAME = "BAAI/bge-small-en-v1.5"
 # Process start-up costs a few seconds, so small folders extract in-process.
 PARALLEL_MIN_FILES = 200
-# The packaged app keeps no extraction cache next to its (read-only) code; the manifest already stores the text.
-USE_EXTRACT_CACHE = not getattr(sys, "frozen", False) and os.environ.get("REFINDER_EXTRACT_CACHE", "1") != "0"
+# Text already read is reused, so quitting while a big folder is being read doesn't start over next time.
+USE_EXTRACT_CACHE = os.environ.get("REFINDER_EXTRACT_CACHE", "1") != "0"
 log = logging.getLogger("refinder")
 
 
@@ -79,8 +79,13 @@ class SearchResponse(BaseModel):
 class StatusResponse(BaseModel):
     indexed_files: int
     chunks: int
-    # idle | extracting | embedding | error
+    # idle | extracting | updating | embedding | error
     state: str
+    # While extracting or updating: files read so far, and the share of their total size (0-1), which tracks time
+    # better because the biggest files are read first.
+    read_files: int = 0
+    files_to_read: int = 0
+    read_fraction: float = 0.0
     embedded_chunks: int
     total_chunks: int
     error: str | None = None
@@ -129,6 +134,29 @@ model_lock = threading.Lock()  # one model, used by the embedding thread and by 
 index_lock = threading.Lock()  # one /index at a time
 index_state = "idle"
 index_error: str | None = None
+read_files = files_to_read = 0
+read_fraction = 0.0
+
+
+def _track_reading(files: list[Path]):
+    """Reset the reading progress for these files and return the callback that advances it."""
+    global read_files, files_to_read, read_fraction
+    from evaluation.custom import _size
+
+    total = sum(_size(f) for f in files) or 1
+    read_files, files_to_read, read_fraction = 0, len(files), 0.0
+
+    def advance(n: int, n_bytes: int) -> None:
+        global read_files, read_fraction
+        read_files, read_fraction = n, min(1.0, n_bytes / total)
+
+    return advance
+
+
+def _check_readable(folder: Path) -> None:
+    """Raise OSError if the folder can't be listed (blocked by macOS privacy settings, or an unplugged drive)."""
+    with os.scandir(folder) as entries:
+        next(entries, None)
 
 
 def _get_embedder():
@@ -171,9 +199,22 @@ def _extract(paths_by_root: dict[int, list[Path]]) -> list[tuple[int, str, list[
     for r, files in paths_by_root.items():
         root = Path(roots[r])
         workers = min(8, os.cpu_count() or 1) if len(files) >= PARALLEL_MIN_FILES else 1
-        rel, _, pieces, _ = load_corpus(root, workers=workers, files=files, use_cache=USE_EXTRACT_CACHE)
+        rel, _, pieces, _ = load_corpus(root, workers=workers, files=files, use_cache=USE_EXTRACT_CACHE,
+                                        on_progress=_track_reading(files))
         out += [(r, str(root / p), [x.text for x in ps]) for p, ps in zip(rel, pieces)]
     return out
+
+
+def _access_denied(path: str) -> bool:
+    """Is the file (or its folder) blocked, rather than gone?"""
+    try:
+        os.stat(path)
+        _check_readable(Path(path).parent)
+    except PermissionError:
+        return True
+    except OSError:
+        pass
+    return False
 
 
 def reconcile(files: set[str], folders: set[str]) -> bool:
@@ -189,6 +230,15 @@ def reconcile(files: set[str], folders: set[str]) -> bool:
         return False
     try:
         roots, whole = store.roots(), store.whole_roots()
+        # A folder we can't list right now (no permission, unplugged drive) is not an empty folder: leave its files
+        # indexed instead of dropping them all.
+        unreadable = set()
+        for i, r in enumerate(roots):
+            try:
+                _check_readable(Path(r))
+            except OSError as e:
+                unreadable.add(i)
+                log.warning("Can't read %s, keeping its index as is: %s", r, e)
         inside = lambda child, parent: child == parent or child.startswith(parent.rstrip(os.sep) + os.sep)
 
         def root_index(path: str) -> int | None:  # the innermost indexed folder holding this path
@@ -218,7 +268,9 @@ def reconcile(files: set[str], folders: set[str]) -> bool:
             if wanted_file(Path(f), Path(roots[r]), whole[r]):
                 current[f] = r
         paths = store.manifest["paths"]
-        removed = [i for i in scope if paths[i] not in current]
+        scope = {i for i in scope if store.manifest["root_of"][i] not in unreadable}
+        current = {p: r for p, r in current.items() if r not in unreadable}
+        removed = [i for i in scope if paths[i] not in current and not _access_denied(paths[i])]
         changed = []
         for i in scope:
             if paths[i] in current:
@@ -288,6 +340,9 @@ def _exit_with_parent() -> None:
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
+                # Take the file-reading worker processes along; they'd otherwise keep running on their own.
+                if os.name == "posix" and os.getpgrp() == os.getpid():
+                    os.killpg(os.getpgrp(), signal.SIGKILL)
                 os._exit(0)
             except PermissionError:
                 pass
@@ -309,18 +364,28 @@ def index_folder(request: IndexRequest) -> IndexResponse:
     continues in the background (poll /status)."""
     global index_state, index_error, embedder
 
-    from evaluation.custom import list_files, load_corpus
-
     folder = Path.home() if request.whole_computer else Path(request.folder).expanduser().resolve()
     if not folder.is_dir():
         raise HTTPException(status_code=404, detail="Folder not found")
+    try:
+        _check_readable(folder)
+    except OSError:
+        raise HTTPException(status_code=403, detail=(
+            f"ReFinder isn't allowed to read “{folder.name}”. Allow it in System Settings → Privacy & Security → "
+            "Files and Folders, then try again."))
     if not index_lock.acquire(blocking=False):
         raise HTTPException(status_code=409, detail="Already indexing a folder")
     adding = request.mode == "add" and store.ready()
     prev_state = index_state
     try:
+        # Set the state before the imports below, which take seconds the first time: the app is already polling.
         index_state, index_error = "extracting", None
-        files = list_files(folder, whole_computer=request.whole_computer)
+        _track_reading([])
+        from evaluation.custom import list_files, load_corpus
+        from refinder.extract import SUPPORTED_SUFFIXES
+
+        files = [f for f in list_files(folder, whole_computer=request.whole_computer)
+                 if f.suffix.lower() in SUPPORTED_SUFFIXES and not f.name.startswith((".", "~$"))]
         if adding:  # never re-read files that are already indexed (e.g. a parent of an indexed folder)
             known = set(store.keyword["path_id"])
             files = [f for f in files if str(f) not in known]
@@ -330,7 +395,8 @@ def index_folder(request: IndexRequest) -> IndexResponse:
                                      extract_s=0.0)
         workers = min(8, os.cpu_count() or 1) if len(files) >= PARALLEL_MIN_FILES else 1
         new_paths, _, new_pieces, stats = load_corpus(folder, workers=workers, files=files,
-                                                      use_cache=USE_EXTRACT_CACHE)
+                                                      use_cache=USE_EXTRACT_CACHE,
+                                                      on_progress=_track_reading(files))
         if not new_paths:
             index_state = prev_state if adding else "idle"
             raise HTTPException(status_code=400, detail="Folder contains no supported files")
@@ -452,6 +518,9 @@ def status() -> StatusResponse:
         indexed_files=store.live_count(),
         chunks=store.count(),
         state=index_state,
+        read_files=read_files,
+        files_to_read=files_to_read,
+        read_fraction=read_fraction,
         embedded_chunks=store.embedded_chunks,
         total_chunks=store.total_chunks,
         error=index_error,

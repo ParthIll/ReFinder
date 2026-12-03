@@ -39,7 +39,7 @@ function filterParams(f: Filters): string {
 }
 const formatDate = (t: number) => t ? new Date(t * 1000).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' }) : '—';
 const formatSize = (b: number) => b < 1e3 ? `${b} B` : b < 1e6 ? `${(b / 1e3).toFixed(0)} KB` : b < 1e9 ? `${(b / 1e6).toFixed(1)} MB` : `${(b / 1e9).toFixed(2)} GB`;
-type Status = { indexed_files: number; chunks: number; state: string; embedded_chunks: number; total_chunks: number; error: string | null; folder: string | null; folders: string[]; whole_computer: boolean; file_types: Record<string, number> };
+type Status = { indexed_files: number; chunks: number; state: string; embedded_chunks: number; total_chunks: number; read_files: number; files_to_read: number; read_fraction: number; error: string | null; folder: string | null; folders: string[]; whole_computer: boolean; file_types: Record<string, number> };
 type Theme = 'system' | 'light' | 'dark';
 type Mode = 'smart' | 'keyword';
 const API = import.meta.env.DEV ? '/api' : 'http://127.0.0.1:8000';
@@ -137,6 +137,8 @@ function App() {
   // "Understanding" = embedding chunks for meaning search. Track the rate between polls for a time-left estimate.
   const embedding = status?.state === 'embedding' && (status.total_chunks || 0) > 0;
   const embedPct = embedding ? Math.min(100, (100 * status!.embedded_chunks) / status!.total_chunks) : 0;
+  const reading = (status?.state === 'extracting' || status?.state === 'updating') && status.files_to_read > 0;
+  const readPct = reading ? 100 * status!.read_fraction : 0;
   const embedStart = useRef<{ t: number; done: number; total: number } | null>(null);
   const [etaSeconds, setEtaSeconds] = useState<number | null>(null);
   useEffect(() => {
@@ -229,13 +231,13 @@ function App() {
   const folderLabel = status?.whole_computer && folders.length === 1 ? 'Whole computer' : folders.length > 1 ? `${folders.length} folders` : currentFolder ? filename(currentFolder) : '';
   async function startIndex(body: { folder?: string; whole_computer?: boolean; mode?: 'add' | 'replace' }, label: string) {
     setBusy(true); setError('');
-    // /index returns once files are read; poll meanwhile so the sidebar shows "Reading files…".
-    const poll = setTimeout(() => void refreshStatus(), 300);
+    // /index returns once files are read, which can take minutes for a big folder; poll meanwhile to show progress.
+    const poll = setInterval(() => void refreshStatus(), 1000);
     try {
       await request('/index', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       setFolder(label); setResults([]); setSelected(null); setSearched(false); setSuggestion(null);
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not index folder'); }
-    finally { clearTimeout(poll); setBusy(false); await refreshStatus(); }
+    finally { clearInterval(poll); setBusy(false); await refreshStatus(); }
   }
   // "add" indexes only the new folder's files next to what is already indexed; "replace" starts over with it.
   async function chooseFolder(mode: 'add' | 'replace') {
@@ -326,13 +328,17 @@ function App() {
   return <div className={`app ${collapsed ? 'sidebar-collapsed' : ''}`}>
     <aside className="sidebar"><div className="sidebar-head"><span className="brand">ReFinder</span><button className="icon-button collapse-button" title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'} onClick={() => setCollapsed(!collapsed)}><Icon name="sidebar"/></button></div>
       <div className="sidebar-scroll"><p className="section-label">LIBRARY</p><button className={`nav-item ${mode === 'smart' ? 'active' : ''}`} title="Search" onClick={() => switchMode('smart')}><Icon name="search"/><span>Search</span></button><button className={`nav-item ${mode === 'keyword' ? 'active' : ''}`} title="Keyword search" onClick={() => switchMode('keyword')}><Icon name="keyword"/><span>Keyword search</span></button><p className="section-label folder-label">FOLDER</p>{folders.map(f => <div key={f} className="nav-item folder-item" title={f}><Icon name={isHome(f) ? 'computer' : 'folder'}/><span>{isHome(f) ? 'Whole computer' : filename(f)}</span><button className="folder-remove" onClick={() => void removeFolder(f)} disabled={busy} aria-label={`Stop searching ${filename(f)}`} title="Remove from search"><Icon name="close"/></button></div>)}<button className="nav-item" title="Add a folder to search" onClick={() => chooseFolder(folders.length ? 'add' : 'replace')} disabled={busy}><Icon name="plus"/><span>{folders.length ? 'Add folder' : 'Choose folder'}</span></button>{folders.length > 0 && <button className="nav-item" title="Search a different folder instead" onClick={() => chooseFolder('replace')} disabled={busy}><Icon name="swap"/><span>Replace all</span></button>}<button className="nav-item" title="Index whole computer" onClick={indexWholeComputer} disabled={busy}><Icon name="computer"/><span>Index whole computer</span></button></div>
-      <div className="sidebar-bottom">{embedding && <div className="embed-progress" title={`${status!.embedded_chunks.toLocaleString()} of ${status!.total_chunks.toLocaleString()} passages understood`}>
+      <div className="sidebar-bottom">{reading && <div className="embed-progress">
+        <div className="embed-progress-label"><span>Reading files</span><span>{Math.floor(readPct)}%</span></div>
+        <div className="progress-track" role="progressbar" aria-label="Reading files" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.floor(readPct)}><div className="progress-fill" style={{ width: `${readPct}%` }}/></div>
+        <div className="embed-progress-sub">{status!.read_files.toLocaleString()} of {status!.files_to_read.toLocaleString()} files. Big folders can take a few minutes the first time.</div>
+      </div>}{embedding && <div className="embed-progress" title={`${status!.embedded_chunks.toLocaleString()} of ${status!.total_chunks.toLocaleString()} passages understood`}>
         <div className="embed-progress-label"><span>Understanding files</span><span>{Math.floor(embedPct)}%</span></div>
         <div className="progress-track" role="progressbar" aria-label="Understanding files" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.floor(embedPct)}><div className="progress-fill" style={{ width: `${embedPct}%` }}/></div>
         <div className="embed-progress-sub">{etaText || 'Keyword search works now; results get smarter as this finishes.'}</div>
       </div>}<div className="index-status" title={statusText}><span className={`status-dot ${status ? 'online' : ''}`}/><span>{embedding && !collapsed ? `${status!.indexed_files.toLocaleString()} files indexed` : statusText}</span></div><button className="nav-item" title="Settings" onClick={() => setSettingsOpen(true)}><Icon name="settings"/><span>Settings</span></button></div>
     </aside>
-    <main className="workspace">{(embedding || status?.state === 'extracting' || status?.state === 'updating') && <div className={`top-progress ${embedding ? '' : 'indeterminate'}`} aria-hidden="true"><div style={embedding ? { width: `${embedPct}%` } : undefined}/></div>}<header className="page-heading"><h1>{mode === 'keyword' ? 'Keyword search' : 'Search'}</h1><span className="shortcut">⌘ K</span></header><form className="search-box" onSubmit={search}><Icon name="search"/><input ref={inputRef} value={query} onChange={e => setQuery(e.target.value)} placeholder={mode === 'keyword' ? 'Find files containing these words' : 'Search your files by meaning'} aria-label="Search your files"/><button type="submit" disabled={busy || (!query.trim() && !filtersOn)}>Search</button></form>
+    <main className="workspace">{(embedding || status?.state === 'extracting' || status?.state === 'updating') && <div className={`top-progress ${embedding || reading ? '' : 'indeterminate'}`} aria-hidden="true"><div style={embedding ? { width: `${embedPct}%` } : reading ? { width: `${readPct}%` } : undefined}/></div>}<header className="page-heading"><h1>{mode === 'keyword' ? 'Keyword search' : 'Search'}</h1><span className="shortcut">⌘ K</span></header><form className="search-box" onSubmit={search}><Icon name="search"/><input ref={inputRef} value={query} onChange={e => setQuery(e.target.value)} placeholder={mode === 'keyword' ? 'Find files containing these words' : 'Search your files by meaning'} aria-label="Search your files"/><button type="submit" disabled={busy || (!query.trim() && !filtersOn)}>Search</button></form>
       {filterBar}
       <div className="scope-row"><span title={folders.join('\n')}>{folderLabel || 'All indexed files'}</span><span>{busy ? 'Searching or indexing…' : statusText}</span></div>
       {error && <div className="error" role="alert">{error === 'Failed to fetch' ? 'Could not connect to the local ReFinder server. Start the backend and try again.' : error}</div>}
