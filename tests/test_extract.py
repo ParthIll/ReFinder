@@ -1,0 +1,98 @@
+"""Text extraction: every supported type gives pieces, with page/slide/row/sheet locations parsed off the text."""
+
+from pathlib import Path
+
+import pytest
+
+from evaluation.custom import load_corpus
+from refinder.extract import SUPPORTED_SUFFIXES, UnsupportedFile, extract_pieces, extract_text
+
+# Suffixes with no test file here: .markdown and .tsv share the .md and .csv extractors.
+NOT_COVERED = {".markdown", ".tsv"}
+
+
+def files_by_suffix(root: Path) -> dict[str, Path]:
+    return {p.suffix.lower(): p for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+def test_corpus_covers_supported_types(corpus):
+    assert SUPPORTED_SUFFIXES - NOT_COVERED <= set(files_by_suffix(corpus))
+
+
+@pytest.mark.parametrize("suffix", sorted(SUPPORTED_SUFFIXES - NOT_COVERED))
+def test_each_type_extracts_pieces(corpus, suffix):
+    pieces = extract_pieces(files_by_suffix(corpus)[suffix])
+    assert pieces and all(p.text.strip() for p in pieces)
+    assert [p.location["piece"] for p in pieces] == sorted(p.location["piece"] for p in pieces)
+
+
+def test_pdf_pieces_have_pages_and_no_labels(corpus):
+    pieces = extract_pieces(corpus / "finance/lease_2024.pdf")
+    assert all("page" in p.location for p in pieces)
+    assert pieces[0].location["page"] == 1
+    assert not any(p.text.startswith("Page ") for p in pieces)
+    assert "RESIDENTIAL LEASE AGREEMENT" in extract_text(corpus / "finance/lease_2024.pdf")
+
+
+def test_pptx_pieces_are_slides(corpus):
+    pieces = extract_pieces(corpus / "talks/migration_talk.pptx")
+    assert [p.location["slide"] for p in pieces] == [1, 2]
+    assert "Zebra migration" in pieces[0].text and not pieces[0].text.startswith("Slide")
+    assert "Crocodiles" in pieces[1].text
+
+
+def test_csv_pieces_are_rows(corpus):
+    pieces = extract_pieces(corpus / "finance/budget_2026.csv")
+    assert pieces[0].location["row"] == 2  # row 1 is the header
+    assert "Mortgage" in pieces[0].text
+
+
+def test_xlsx_keeps_sheet_name_and_range(corpus):
+    pieces = extract_pieces(corpus / "data/warehouse_stock.xlsx")
+    assert pieces[0].location["sheet"] == "Inventory"
+    assert pieces[0].location["range"] == "A1:C3"
+    assert pieces[0].text.startswith("Sheet: Inventory\n")
+    assert "sprocket" in extract_text(corpus / "data/warehouse_stock.xlsx")
+
+
+def test_eml_has_headers_then_body(corpus):
+    pieces = extract_pieces(corpus / "mail/kayak_rental.eml")
+    assert pieces[0].text.startswith("Subject: Kayak rental confirmation")
+    assert "From: alex@example.com" in pieces[0].text
+    assert any("Lake Travis" in p.text for p in pieces[1:])
+
+
+@pytest.mark.parametrize("name", ["photo.xyz", "noext", "~$draft.docx", ".hidden.txt"])
+def test_unsupported_or_temp_files_are_rejected(tmp_path, name):
+    f = tmp_path / name
+    f.write_text("hello", encoding="utf-8")
+    with pytest.raises(UnsupportedFile):
+        extract_pieces(f)
+
+
+def test_load_corpus_skips_unsupported(tmp_path):
+    (tmp_path / "keep.txt").write_text("kept text", encoding="utf-8")
+    (tmp_path / "image.xyz").write_bytes(b"\x00\x01")
+    paths, texts, _, stats = load_corpus(tmp_path, use_cache=False)
+    assert paths == ["keep.txt"] and texts == ["kept text"]
+    assert stats["skipped"] == {".xyz": 1}
+
+
+def test_corrupt_file_is_reported_not_raised(tmp_path):
+    (tmp_path / "broken.pdf").write_bytes(b"not a pdf")
+    (tmp_path / "ok.md").write_text("# fine", encoding="utf-8")
+    paths, _, _, stats = load_corpus(tmp_path, use_cache=False)
+    assert paths == ["ok.md"]
+    assert list(stats["failed"]) == ["broken.pdf"]
+
+
+@pytest.mark.xfail(strict=True, reason="product bug: evaluation/custom.py extract_cached writes its pickle cache even "
+                   "when use_cache=False, though server.py relies on that flag to keep the packaged app from writing "
+                   "a cache next to its read-only code")
+def test_no_cache_written_when_caching_is_off(tmp_path):
+    import evaluation.custom as custom
+
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/a.txt").write_text("some text", encoding="utf-8")
+    load_corpus(tmp_path / "docs", use_cache=False)
+    assert not custom.EXTRACT_CACHE.exists()  # conftest points EXTRACT_CACHE at an unused tmp folder

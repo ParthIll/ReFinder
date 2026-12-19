@@ -1,0 +1,179 @@
+"""ChromaIndex (evaluation/database.py): build, hybrid and keyword search, filters, browse, incremental updates."""
+
+import os
+import shutil
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from conftest import build_index, query, read_folder
+from evaluation.database import ChromaIndex, Filters
+
+
+def rel(index, hits) -> list[str]:
+    root = Path(index.roots()[0])
+    return [Path(h["path"]).relative_to(root).as_posix() for h in hits]
+
+
+def test_build_embeds_every_file(index, corpus):
+    n_files = len(read_folder(corpus)[0])
+    assert index.ready() and index.embedding_complete()
+    assert index.live_count() == n_files == 14
+    assert index.count() == index.total_chunks > 0
+    assert index.file_types()["md"] == 4
+    assert index.model_key() == "bge-small"
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("recursion base case stack overflow", "school/cs101/notes.txt"),
+    ("half marathon training paces", "health/running_plan.md"),
+    ("crocodiles at the river crossing", "talks/migration_talk.pptx"),
+    ("kayaks Lake Travis", "mail/kayak_rental.eml"),
+    ("best man speech wedding", "personal/wedding_toast_draft.docx"),
+    ("sprocket flange gasket", "data/warehouse_stock.xlsx"),
+])
+def test_search_finds_the_file(index, fake_embedder, text, expected):
+    assert query(index, fake_embedder, text, k=5)[0] == expected
+
+
+def test_search_result_fields(index, fake_embedder):
+    hit = index.search("Saturn rings", fake_embedder.encode_query("Saturn rings"), k=3)[0]
+    assert {"path", "score", "snippet", "passage", "chunk_id", "modified", "added", "size", "type"} <= set(hit)
+    assert 0 < hit["score"] <= 1
+    assert "Saturn" in hit["snippet"] and hit["type"] == "txt" and hit["size"] > 0
+    assert Path(hit["path"]).is_absolute()
+
+
+def test_search_without_vectors_is_keyword_only(index):
+    assert rel(index, index.search("Saturn rings", None, k=3))[0] == "notes/telescope.txt"
+
+
+def test_filename_match_ranks_first(index, fake_embedder):
+    assert query(index, fake_embedder, "banana bread")[0] == "personal/recipes/banana_bread.md"
+
+
+def test_keyword_search(index):
+    hits = index.keyword_search("crocodiles", k=5)
+    assert rel(index, hits) == ["talks/migration_talk.pptx"]
+    assert hits[0]["score"] == 1.0 and "Crocodiles" in hits[0]["snippet"]
+    assert index.keyword_search("xylophonequartz") == []
+
+
+def test_typo_suggestion(index):
+    assert index.suggest("telescpoe") == "telescope"
+    assert index.suggest("telescope") is None
+
+
+def test_type_filter_narrows_both_modes(index, fake_embedder):
+    pdf_only = Filters(types={"pdf"})
+    hits = index.search("lease rent", fake_embedder.encode_query("lease rent"), k=10, filters=pdf_only)
+    assert hits and {h["type"] for h in hits} == {"pdf"}
+    assert {h["type"] for h in index.keyword_search("rent", k=10, filters=pdf_only)} <= {"pdf"}
+
+
+def test_folder_and_size_filters(index, fake_embedder):
+    in_notes = rel(index, index.search("notes", fake_embedder.encode_query("notes"), k=20,
+                                       filters=Filters(folder="notes")))
+    assert in_notes and all(p.startswith("notes/") for p in in_notes)
+    small = index.browse(Filters(max_size=1000), k=50)
+    assert small and all(h["size"] <= 1000 for h in small)
+
+
+def test_browse_lists_matching_files_newest_first(index):
+    hits = index.browse(Filters(types={"md"}), k=20)
+    assert len(hits) == 4 and {h["type"] for h in hits} == {"md"}
+    modified = [h["modified"] for h in hits]
+    assert modified == sorted(modified, reverse=True)
+    assert index.browse(Filters(), k=20) == []  # no filter: nothing to list
+
+
+def test_similar_excludes_the_file_itself(index, corpus):
+    path = str(corpus / "finance/lease_2024.pdf")
+    hits = index.similar(path, k=5)
+    assert hits and path not in [h["path"] for h in hits]
+    assert index.similar(str(corpus / "nope.txt")) == []
+
+
+def test_reload_from_disk(index, fake_embedder, tmp_path):
+    again = ChromaIndex(tmp_path / "db")
+    assert again.load()
+    assert again.embedding_complete() and again.count() == index.count()
+    assert query(again, fake_embedder, "Saturn rings telescope")[0] == "notes/telescope.txt"
+
+
+def test_deleted_file_is_tombstoned(index, fake_embedder, corpus):
+    path = str(corpus / "notes/telescope.txt")
+    doc_id = index.path_id(path)
+    before = index.live_count()
+    index.apply_changes([], [doc_id])
+    index.embed(fake_embedder, index.generation, threading.Lock())
+    assert index.path_id(path) is None and index.live_count() == before - 1
+    assert doc_id in index.manifest["deleted"] and index.manifest["pieces"][doc_id] == []
+    assert len(index.manifest["paths"]) == before  # ids never shift
+    assert index.collection.get(where={"doc_id": doc_id})["ids"] == []
+    assert "notes/telescope.txt" not in query(index, fake_embedder, "Saturn rings telescope", k=20)
+    assert index.keyword_search("Saturn") == []
+
+
+def test_changed_file_is_reindexed_under_a_new_id(index, fake_embedder, corpus):
+    f = corpus / "notes/telescope.txt"
+    old_id = index.path_id(str(f))
+    f.write_text("Telescope night\n\nNeptune looked blue and tiny through the eyepiece.\n", encoding="utf-8")
+    [path], [pieces] = read_folder(corpus, files=[f])
+    index.apply_changes([(0, path, pieces)], [old_id])
+    index.embed(fake_embedder, index.generation, threading.Lock())
+    new_id = index.path_id(str(f))
+    assert new_id != old_id and old_id in index.manifest["deleted"]
+    assert index.embedding_complete()
+    assert query(index, fake_embedder, "Neptune eyepiece")[0] == "notes/telescope.txt"
+    assert index.keyword_search("Saturn") == []
+    assert index.stamp(new_id)[1] == f.stat().st_size
+
+
+def test_add_folder_keeps_existing_vectors(index, fake_embedder, tmp_path):
+    extra = tmp_path / "extra"
+    extra.mkdir()
+    (extra / "volcano.txt").write_text("Lava flows from the volcano near the caldera.", encoding="utf-8")
+    chunks_before, encoded_before = index.count(), fake_embedder.encoded
+    paths, pieces = read_folder(extra)
+    index.add(extra, paths, pieces)
+    index.embed(fake_embedder, index.generation, threading.Lock())
+    assert len(index.roots()) == 2
+    assert fake_embedder.encoded - encoded_before == 1  # only the new file's one chunk
+    assert index.count() == chunks_before + 1
+    top = index.search("volcano caldera", fake_embedder.encode_query("volcano caldera"))[0]
+    assert top["path"] == str(extra / "volcano.txt")
+
+
+def test_file_vector_and_reranker_model(tmp_path, corpus, fake_embedder):
+    """leaf-ir: whole-file vectors + reranker (the fake cross-encoder from conftest)."""
+    store = ChromaIndex(tmp_path / "db-leaf")
+    build_index(store, corpus, fake_embedder, model_key="leaf-ir")
+    assert store.spec().file_vector and store.spec().reranker
+    assert store.files.count() == store.live_count()
+    assert query(store, fake_embedder, "crocodiles at the river crossing")[0] == "talks/migration_talk.pptx"
+    assert query(store, fake_embedder, "kayaks Lake Travis")[0] == "mail/kayak_rental.eml"
+
+
+def test_new_index_cancels_running_embed(index, fake_embedder, corpus):
+    from evaluation.database import Cancelled
+
+    paths, pieces = read_folder(corpus)
+    stale = index.replace(corpus, paths, pieces, "bge-small")
+    index.replace(corpus, paths, pieces, "bge-small")
+    with pytest.raises(Cancelled):
+        index.embed(fake_embedder, stale, threading.Lock())
+
+
+@pytest.mark.xfail(strict=True, reason="product bug: ChromaIndex.fuse ranks BM25/dense lists with enumerate(), so "
+                   "exact duplicate files get different scores; CLAUDE.md says tied scores must share a rank")
+def test_duplicate_files_tie(index, fake_embedder, corpus, tmp_path):
+    (corpus / "copy").mkdir()
+    shutil.copy2(corpus / "notes/telescope.txt", corpus / "copy/telescope.txt")
+    store = ChromaIndex(tmp_path / "db-dup")
+    build_index(store, corpus, fake_embedder)
+    hits = store.search("Saturn rings refractor", fake_embedder.encode_query("Saturn rings refractor"), k=2)
+    assert {Path(h["path"]).parent.name for h in hits} == {"notes", "copy"}
+    assert hits[0]["score"] == hits[1]["score"]
