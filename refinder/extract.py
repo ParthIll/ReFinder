@@ -70,6 +70,8 @@ class UnsupportedFile(Exception):
 class Piece:
     text: str
     location: dict  # always has "piece" (1-based order in the file); plus page/paragraph/slide/row/table/sheet/range
+    kind: str = "text"
+    asset: str | None = None
 
 
 def _ints(**groups: str | None) -> dict:

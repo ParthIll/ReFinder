@@ -186,6 +186,37 @@ def _where(allowed: np.ndarray | None) -> dict | None:
     return {"doc_id": {"$in": ids}} if ids else {}
 
 
+def compact_locations(locations: list[dict] | None) -> list[dict] | None:
+    """A file's piece locations as the manifest stores them: without the "piece" number (implied by position), []
+    when no piece has more than that (plain text), None when unknown (index from before locations were kept)."""
+    if locations is None:
+        return None
+    out = [{k: v for k, v in loc.items() if k != "piece"} for loc in locations]
+    return out if any(out) else []
+
+
+def _piece_spans(pieces: list[str], chunks: list, cap: int) -> list[tuple[int, int] | None]:
+    """(first, last) piece index of each chunk. For files over 3x the cap, chunk_pieces_capped numbers pieces from
+    the start of each window it chunked, so those chunks are found by their lines' text instead (None if not found,
+    e.g. a giant piece re-decoded by the tokenizer)."""
+    from refinder.embedder import CHARS_PER_CHUNK
+
+    if not cap or -(-sum(map(len, pieces)) // CHARS_PER_CHUNK) <= 3 * cap:
+        return [None if c.first_piece is None else (c.first_piece, c.last_piece) for c in chunks]
+    joined = "\n".join(pieces)
+    starts = np.cumsum([0] + [len(p) + 1 for p in pieces])
+    piece_at = lambda pos: int(np.searchsorted(starts, pos, side="right")) - 1
+    out, pos = [], 0
+    for c in chunks:  # in file order, so each chunk is searched for from where the previous one started
+        hits = []
+        for line in c.text.split("\n"):
+            if len(line) >= 20 and (i := joined.find(line, hits[-1] if hits else pos)) >= 0:
+                hits.append(i)
+        pos = hits[0] if hits else pos
+        out.append((piece_at(hits[0]), piece_at(hits[-1])) if hits else None)
+    return out
+
+
 def _tied_ranks(order: list[int], score: dict[int, float]) -> dict[int, int]:
     """1-based rank of each id in `order` (sorted best first); equal scores share the best rank, so exact duplicate
     files stay tied after rank fusion."""
@@ -301,6 +332,7 @@ class ChromaIndex:
         data.setdefault("whole", [False] * len(data["roots"]))
         if "stamps" not in data:  # older index: treat the files as unchanged since indexing
             data["stamps"] = [list(_stamp(p)) for p in data["paths"]]
+        data.setdefault("locations", [None] * len(data["paths"]))  # older index: where matches are is unknown
         self._set_keyword(data)
         self.embedded_docs = int(data.get("embedded_docs", 0))
         self.embedded_chunks = self.count()
@@ -377,14 +409,16 @@ class ChromaIndex:
         return self.generation
 
     def replace(self, root: Path, paths: list[str], pieces: list[list[str]], model_key: str,
-                whole: bool = False) -> int:
+                whole: bool = False, locations: list[list[dict]] | None = None) -> int:
         """Stage 1: replace the whole index with a keyword-only one over these files (absolute paths) from one
-        folder, to be embedded with model `model_key`. Returns the new generation."""
+        folder, to be embedded with model `model_key`. `locations` are each piece's Piece.location, if known.
+        Returns the new generation."""
         spec = models.get(model_key)
         with self.lock:
             generation = self._reset_vectors(spec)
         self._set_keyword({"roots": [str(root)], "whole": [whole], "root_of": [0] * len(paths),
                            "model_name": spec.name, "model_key": spec.key, "paths": paths, "pieces": pieces,
+                           "locations": [compact_locations(l) for l in locations or [None] * len(paths)],
                            "stamps": [list(_stamp(p)) for p in paths], "deleted": []})
         self._write_manifest()
         return generation
@@ -399,7 +433,8 @@ class ChromaIndex:
         self._write_manifest()
         return generation
 
-    def add(self, root: Path, paths: list[str], pieces: list[list[str]], whole: bool = False) -> int:
+    def add(self, root: Path, paths: list[str], pieces: list[list[str]], whole: bool = False,
+            locations: list[list[dict]] | None = None) -> int:
         """Stage 1 for an extra folder: append these files (absolute paths, none already indexed) and rebuild the
         keyword index over everything. Existing files keep their ids and vectors; `embed` then only embeds the new
         files. A folder containing already-indexed folders absorbs them. Returns the new generation."""
@@ -419,7 +454,8 @@ class ChromaIndex:
             roots, whole_flags = list(old["roots"]), list(old_whole)
             root_of = list(old["root_of"]) + [parent] * len(paths)
         manifest = {**old, "roots": roots, "whole": whole_flags, "root_of": root_of, "paths": old["paths"] + paths,
-                    "pieces": old["pieces"] + pieces, "stamps": old["stamps"] + [list(_stamp(p)) for p in paths]}
+                    "pieces": old["pieces"] + pieces, "stamps": old["stamps"] + [list(_stamp(p)) for p in paths],
+                    "locations": old["locations"] + [compact_locations(l) for l in locations or [None] * len(paths)]}
         with self.lock:
             self.generation += 1  # a running embed stops; the next one resumes from embedded_docs
             generation = self.generation
@@ -427,10 +463,10 @@ class ChromaIndex:
         self._write_manifest()
         return generation
 
-    def apply_changes(self, added: list[tuple[int, str, list[str]]], removed: list[int]) -> int:
+    def apply_changes(self, added: list[tuple], removed: list[int]) -> int:
         """Incremental update: mark `removed` ids deleted (their vectors go) and append `added` files as
-        (root index, absolute path, pieces). A changed file is removed and added again under a new id, so only it
-        is re-embedded. Rebuilds the keyword index over everything; returns the new generation."""
+        (root index, absolute path, pieces[, piece locations]). A changed file is removed and added again under a
+        new id, so only it is re-embedded. Rebuilds the keyword index over everything; returns the new generation."""
         old = self.manifest
         removed = sorted(set(removed))
         with self.lock:
@@ -440,13 +476,14 @@ class ChromaIndex:
                 self.collection.delete(where={"doc_id": {"$in": removed}})
                 self.files.delete(where={"doc_id": {"$in": removed}})  # whole-file vectors (file_vector models)
                 self.embedded_chunks = self.count()
-        pieces = list(old["pieces"])
+        pieces, locations = list(old["pieces"]), list(old["locations"])
         for i in removed:
-            pieces[i] = []  # drop the text; the id stays so later ids and vectors don't move
-        manifest = {**old, "pieces": pieces + [p for _, _, p in added],
-                    "paths": old["paths"] + [p for _, p, _ in added],
-                    "root_of": old["root_of"] + [r for r, _, _ in added],
-                    "stamps": old["stamps"] + [list(_stamp(p)) for _, p, _ in added],
+            pieces[i], locations[i] = [], []  # drop the text; the id stays so later ids and vectors don't move
+        manifest = {**old, "pieces": pieces + [a[2] for a in added],
+                    "locations": locations + [compact_locations(a[3] if len(a) > 3 else None) for a in added],
+                    "paths": old["paths"] + [a[1] for a in added],
+                    "root_of": old["root_of"] + [a[0] for a in added],
+                    "stamps": old["stamps"] + [list(_stamp(a[1])) for a in added],
                     "deleted": sorted(set(old.get("deleted", [])) | set(removed))}
         self._set_keyword(manifest)
         self._write_manifest()
@@ -500,11 +537,12 @@ class ChromaIndex:
             self.files.delete(where={"doc_id": {"$gte": first}})
             done_chunks = self.count()
         # Each file's kept chunks, and its full chunk count (for the size penalty; estimated for long files).
-        chunk_texts, owner, n_full = [], [], {}
+        chunk_texts, owner, n_full, spans = [], [], {}, []
         for d, ps in enumerate(self.manifest["pieces"][first:], start=first):
             kept, n_full[d] = embedder.chunk_pieces_capped(ps, spec.max_chunks, spec.sampling)
             chunk_texts += [c.text for c in kept]
             owner += [d] * len(kept)
+            spans += _piece_spans(ps, kept, spec.max_chunks)  # which pieces each chunk came from
         owner = np.asarray(owner, dtype=int)
         sums: dict[int, np.ndarray] = {}  # running sum of each file's chunk vectors (file_vector models)
         ordinal = np.zeros(len(owner), dtype=int)  # chunk position within its file (after capping)
@@ -539,7 +577,8 @@ class ChromaIndex:
                     ids=[f"{owner[i]}:{ordinal[i]}" for i in range(start, end)],
                     embeddings=vecs,
                     documents=batch,
-                    metadatas=[{"path": paths[owner[i]], "doc_id": int(owner[i]), "chunk_index": int(ordinal[i])}
+                    metadatas=[{"path": paths[owner[i]], "doc_id": int(owner[i]), "chunk_index": int(ordinal[i]),
+                                **({"piece_start": spans[i][0], "piece_end": spans[i][1]} if spans[i] else {})}
                                for i in range(start, end)],
                 )
                 self.embedded_chunks = done_chunks + end
@@ -758,17 +797,45 @@ class ChromaIndex:
             score[f] += w_dense / (RRF_K + rank)
         return score
 
-    def _keyword_snippet(self, doc_id: int, tokens: list[str], phrase: str | None) -> str:
-        """The paragraph holding the exact phrase, else the one sharing the most (stemmed) query words."""
+    def _best_piece(self, doc_id: int, tokens: list[str], phrase: str | None, span: tuple[int, int] | None = None
+                    ) -> int | None:
+        """Index of the paragraph holding the exact phrase, else of the one sharing the most (stemmed) query words
+        (the first on ties); only among pieces span[0]..span[1] if given."""
         pieces = self.manifest["pieces"][doc_id]
         if not pieces:
-            return ""
+            return None
+        lo, hi = span or (0, len(pieces) - 1)
+        ids = range(max(lo, 0), min(hi, len(pieces) - 1) + 1) or range(len(pieces))
         if phrase:
-            for p in pieces:
-                if phrase in " ".join(_words(p)):
-                    return p
+            for i in ids:
+                if phrase in " ".join(_words(pieces[i])):
+                    return i
         # Substring match on stems is crude but fast, and only picks which paragraph to show.
-        return max(pieces, key=lambda p: sum(s in p.lower() for s in set(tokens)))
+        return max(ids, key=lambda i: sum(s in pieces[i].lower() for s in set(tokens)))
+
+    def _keyword_snippet(self, doc_id: int, tokens: list[str], phrase: str | None) -> str:
+        i = self._best_piece(doc_id, tokens, phrase)
+        return "" if i is None else self.manifest["pieces"][doc_id][i]
+
+    def _chunk_spans(self, chunks: list[tuple[int, int]]) -> dict[tuple[int, int], tuple[int, int]]:
+        """(first, last) piece of each (doc id, chunk index) whose file has piece locations, from Chroma metadata
+        (chunks embedded before locations were kept have none)."""
+        locs = self.manifest["locations"]
+        chunks = [(d, c) for d, c in chunks if locs[d]]
+        if not chunks:
+            return {}
+        got = self.collection.get(ids=[f"{d}:{c}" for d, c in chunks], include=["metadatas"])
+        return {(m["doc_id"], m["chunk_index"]): (m["piece_start"], m["piece_end"])
+                for m in got["metadatas"] if m and "piece_start" in m}
+
+    def _match(self, doc_id: int, tokens: list[str], span: tuple[int, int] | None) -> dict[str, Any] | None:
+        """Where in the file a result matched: {"kind": "text"} plus the location (page, slide, row, ...) of the
+        piece in `span` sharing the most query words. None if the index doesn't know the file's locations."""
+        locs = self.manifest["locations"][doc_id]
+        if not locs:
+            return None if locs is None else {"kind": "text"}
+        i = self._best_piece(doc_id, tokens, None, span)
+        return {"kind": "text", **(locs[i] if i is not None else {})}
 
     def suggest(self, query: str) -> str | None:
         """The query with each word that no file contains replaced by the closest word that one does (more
@@ -820,9 +887,11 @@ class ChromaIndex:
         phrase = " ".join(_words(query))
         out = []
         for f in top.tolist():
-            text = " ".join(self._keyword_snippet(f, tokens, phrase if " " in phrase else None).split())
+            piece = self._best_piece(f, tokens, phrase if " " in phrase else None)
+            text = " ".join(self.manifest["pieces"][f][piece].split()) if piece is not None else ""
             out.append({"path": self.manifest["paths"][f], "score": float(scores[f]) / best,
                         "snippet": text[:SNIPPET_CHARS], "passage": text[:PASSAGE_CHARS], "chunk_id": None,
+                        "match": self._match(f, tokens, None if piece is None else (piece, piece)),
                         **self._result_meta(f)})
         return out
 
@@ -899,13 +968,18 @@ class ChromaIndex:
         score[~allowed] = 0
         top = [int(g) for g in np.argsort(-score, kind="stable")[:k] if score[g] > 0]
         best = float(score[top[0]]) if top else 1.0
+        spans = self._chunk_spans([(g, dense_hit[g][1]) for g in top if g in dense_hit])
         out = []
         for g in top:
-            text, ci = dense_hit.get(g) or (self._keyword_snippet(g, terms, None), None)
+            if g in dense_hit:
+                (text, ci), span = dense_hit[g], spans.get((g, dense_hit[g][1]))
+            else:
+                piece, ci = self._best_piece(g, terms, None), None
+                text, span = ("", None) if piece is None else (self.manifest["pieces"][g][piece], (piece, piece))
             text = " ".join(text.split())
             out.append({"path": self.manifest["paths"][g], "score": float(score[g]) / best,
                         "snippet": text[:SNIPPET_CHARS], "passage": text[:PASSAGE_CHARS], "chunk_id": ci,
-                        **self._result_meta(g)})
+                        "match": self._match(g, terms, span), **self._result_meta(g)})
         return out
 
     def search(self, query: str, query_vec: np.ndarray | None, k: int = 5,
@@ -936,18 +1010,25 @@ class ChromaIndex:
             best_possible += W_META_TYPE * bool(meta.types) + W_META_DATE * (meta.after is not None or meta.before is not None)
         dense_hit = {f: (text, ci) for f, text, ci in sig["dense"] if text}
         phrase = " ".join(_words(query))
+        spans = self._chunk_spans([(f, dense_hit[f][1]) for f in top if f not in sig["phrase"] and f in dense_hit])
+        keyword_hit = set(sig["keyword"])
         results = []
         for f in top:
             # Show the matching paragraph for literal matches, else the closest chunk by meaning.
-            literal = f in sig["phrase"] or f not in dense_hit
-            text, chunk_index = ((self._keyword_snippet(f, sig["tokens"], phrase if f in sig["phrase"] else None), None)
-                                 if literal else dense_hit[f])
+            if f in sig["phrase"] or f not in dense_hit:
+                piece, chunk_index = self._best_piece(f, sig["tokens"], phrase if f in sig["phrase"] else None), None
+                text, span = ("", None) if piece is None else (self.manifest["pieces"][f][piece], (piece, piece))
+            else:
+                (text, chunk_index), span = dense_hit[f], spans.get((f, dense_hit[f][1]))
+            # Found by its name alone: no word of the query is in its text.
+            name_only = sig["name"][f] > 0 and f not in keyword_hit
             results.append({
                 "path": self.manifest["paths"][f],
                 "score": min(1.0, float(score[f]) / best_possible),
                 "snippet": " ".join(text.split())[:SNIPPET_CHARS],
                 "passage": " ".join(text.split())[:PASSAGE_CHARS],
                 "chunk_id": chunk_index,
+                "match": {"kind": "name"} if name_only else self._match(f, sig["tokens"], span),
                 **self._result_meta(f),
             })
         return results
