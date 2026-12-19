@@ -52,7 +52,7 @@ interface only when it is at least 2x faster on the 8 GB Mac at equal or better 
 | Part | Mac pick | Windows pick | Licence | Why |
 |---|---|---|---|---|
 | Read text in images | Apple Vision, accurate mode, via `ocrmac` (0 MB; 0.21 s per image on an M3 Max [P]) | RapidOCR with PP-OCRv6: "tiny" for bulk (0.22 s on a server CPU [P]), "small" for scans and handwriting (0.61 s [P]) | Vision: part of macOS. PP-OCRv6 and RapidOCR: Apache-2.0 [P] | Vision about 3-5x faster on a Mac (estimate) with no download; PP-OCRv6 is the newest PaddleOCR and runs on the ONNX Runtime we already ship |
-| Speech to text | Parakeet TDT 0.6B on the Neural Engine via FluidAudio (146x real time on an M4 Pro [P]); fallback: Windows pick | Parakeet TDT 0.6B int8 via `onnx-asr` (30x real time on a desktop CPU [P]) | listed as CC-BY-4.0, but its pages disagree (check) | about 2% error on clean speech [P]; word timestamps; invents less text on silence than Whisper |
+| Speech to text | Parakeet TDT 0.6B on the Neural Engine via FluidAudio (146x real time on an M4 Pro [P]); fallback: Windows pick | Parakeet TDT 0.6B int8 via `onnx-asr` (30x real time on a desktop CPU [P]) | CC-BY-4.0, confirmed from the model card Dec 19 [P] | about 2% error on clean speech [P]; word timestamps; invents less text on silence than Whisper |
 | Speech detection | Silero VAD (1 hour scanned in about 3 s [P]) | same | MIT [P] | skips silence and music; cuts long files at pauses, which matters because Parakeet's error rises from 4% to 16% on uncut 60-minute files [P] |
 | Video frames | decode keyframes only, shrink to a small grey image, keep a frame only if it differs from the last kept one | same | depends on the FFmpeg build (see open checks) | about 100x faster than decoding every frame (estimate); one frame per slide is what we want |
 | Picture meaning | SigLIP 2 ViT-B/16 at 224 px via ONNX (about 750 MB at half precision; 5.8 ms per image on a desktop CPU [P]). On 8 GB machines: SigLIP v1 B/16 (about 410 MB, 3 recall points lower [P]) | same | Apache-2.0 code, CC-BY-4.0 weights [P]: credit Google in the app | best measured accuracy at its size (COCO 52.1 [P]; Immich recall 84.9 [P]); larger models add under 1 point for 5-9x the time [P]. PE-Core B/16 (COCO 50.9 [P]) stays in the bake-off |
@@ -125,9 +125,14 @@ search time has mixed evidence and adds about 2 s (estimate).
 
 ## 7. Open checks (Phase 0, before anything ships)
 
-- [ ] Parakeet TDT 0.6B licence: model pages disagree on the wording. Read the licence file itself.
-- [ ] FFmpeg for audio and video decoding: common PyAV wheels include GPL parts. Either build a decode-only LGPL
-      FFmpeg or use the operating system's decoder.
+- [x] Parakeet TDT 0.6B licence: CC-BY-4.0. The v2 and v3 cards say "Use of this model is governed by the
+      CC-BY-4.0 license"; the ONNX (istupakov) and Core ML (FluidInference) conversions are CC-BY-4.0 too. Credit
+      NVIDIA and the converter. Checked Dec 19 from the Hugging Face pages.
+- [ ] FFmpeg for audio and video decoding: the PyAV wheels build FFmpeg with libx264 and libx265 (pyav-ffmpeg
+      `scripts/build-ffmpeg.py`), which are GPL. Treat the wheels as GPL. Fix: build PyAV against our own LGPL
+      decode-only FFmpeg, or ship a separate `ffmpeg` binary. Confirm on a built wheel before release.
+- [ ] RapidOCR PP-OCRv6 model files: hosted on ModelScope (not reachable from the cloud machine); confirm their
+      licence and sizes, and mirror the files rather than download at run time. The RapidOCR code is Apache-2.0.
 - [ ] `apple-fm-sdk`: package name, what it exposes, which macOS versions.
 - [ ] macOS 27 Spotlight: whether it indexes file contents by meaning, and how long the first index takes.
 - [ ] Windows Recall and semantic indexing: current state and file types covered.
@@ -137,6 +142,24 @@ search time has mixed evidence and adds about 2 s (estimate).
 - [ ] EnrichIndex +4.5 points: confirm from the paper.
 - [ ] Homebrew cask rules and the Windows signing price.
 - [ ] Every [P] speed above: replace with our own bake-off numbers (MM-08, MM-10, MM-13, MM-20).
+
+## 8. Licences and download sizes (checked Dec 19 from Hugging Face [P])
+
+| Model | Licence | Download |
+|---|---|---|
+| Parakeet TDT 0.6B v2 / v3, ONNX (istupakov) | CC-BY-4.0 | int8: 652 MB (v2), 666 MB (v3) |
+| Parakeet TDT 0.6B v3, Core ML (FluidInference) | CC-BY-4.0 | about 0.45-0.6 GB (one encoder variant) |
+| SigLIP 2 B/16-224, ONNX (onnx-community) | Apache-2.0 | vision fp16 186 MB, int8 95 MB; text fp16 565 MB, int8 283 MB |
+| SigLIP v1 B/16-224, ONNX (Xenova) | Apache-2.0 (base model; repo has no licence field) | vision fp16 186 MB; text fp16 221 MB |
+| PE-Core B/16-224 | Apache-2.0 | 1.79 GB, PyTorch only (no ONNX build seen) |
+| Silero VAD | MIT | 2.2 MB |
+| mdbr-leaf-ir (in use) | Apache-2.0 | 90 MB; ONNX int8 23 MB |
+| gte-reranker-modernbert-base (in use) | Apache-2.0 | 598 MB; ONNX int8 151 MB |
+
+Credits page needs: NVIDIA (Parakeet, CC-BY-4.0, with the converter), Google (SigLIP), Meta (PE-Core if used),
+MongoDB, Alibaba, PaddleOCR/RapidOCR, Silero, onnx-asr; the Apache-2.0 notice text. Use the `onnx-community` SigLIP
+repo, which states its licence. SigLIP 2's text half is large (283 MB at int8), so on 8 GB Macs SigLIP v1 stays the
+fallback.
 
 ## Sources
 
