@@ -177,3 +177,10 @@ def test_duplicate_files_tie(index, fake_embedder, corpus, tmp_path):
     hits = store.search("Saturn rings refractor", fake_embedder.encode_query("Saturn rings refractor"), k=2)
     assert {Path(h["path"]).parent.name for h in hits} == {"notes", "copy"}
     assert hits[0]["score"] == hits[1]["score"]
+
+
+def test_open_file_limit_raised_before_chroma(tmp_path):
+    """Chroma's index cache is a fifth of the open-file limit; at the OS defaults it is small enough for two
+    collections to evict each other (chroma-core/chroma#7946). ChromaIndex raises the limit first."""
+    store = ChromaIndex(tmp_path / "db-limit")
+    assert store.client._server.hnsw_cache_size >= 400

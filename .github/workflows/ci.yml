@@ -2,6 +2,7 @@ name: CI
 
 on:
   push:
+    branches: [main]  # pull requests run through pull_request, so each push runs once
   pull_request:
 
 jobs:

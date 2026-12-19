@@ -178,6 +178,33 @@ def _name_words(path: str) -> tuple[list[str], list[str]]:
     return both(p.stem), [w for part in p.parent.parts for w in both(part)]
 
 
+OPEN_FILES_WANTED = 8192
+
+
+def raise_open_file_limit(wanted: int = OPEN_FILES_WANTED) -> int:
+    """Raise this process's open-file limit (up to `wanted`) and return it. Chroma sizes its index cache at a
+    fifth of this limit; at the defaults (256 for a Mac app started from Finder, 512 on Windows) two small
+    collections can push each other out of it, and a collection with under 1,000 vectors, which is never written
+    to disk, then fails every query with "Error creating hnsw segment reader: Nothing found on disk" until the
+    app restarts (chroma-core/chroma#7946, chromadb 1.5.9). Call before creating the Chroma client."""
+    if sys.platform == "win32":
+        crt = ctypes.windll.msvcrt  # the C runtime Chroma reads the limit from
+        for n in (wanted, 2048):  # older C runtimes cap it at 2048
+            if crt._setmaxstdio(n) != -1:
+                break
+        return crt._getmaxstdio()
+    import resource
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = wanted if hard == resource.RLIM_INFINITY else min(wanted, hard)
+    if soft < target:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+        except (ValueError, OSError):
+            pass
+    return resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+
+
 def _where(allowed: np.ndarray | None) -> dict | None:
     """Chroma filter for the files a search may return: None = all files, {} = none of them."""
     if allowed is None:
@@ -237,6 +264,7 @@ class ChromaIndex:
         self.persist_dir = Path(persist_dir) if persist_dir else DEFAULT_PERSIST_DIR
         self.persist_dir.mkdir(parents=True, exist_ok=True)
         self.manifest_path = self.persist_dir / MANIFEST_NAME
+        raise_open_file_limit()  # before the client: Chroma sizes its index cache from this limit
         self.client = chromadb.PersistentClient(
             path=str(self.persist_dir),
             settings=Settings(anonymized_telemetry=False, allow_reset=True),
