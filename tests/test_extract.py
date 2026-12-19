@@ -86,9 +86,6 @@ def test_corrupt_file_is_reported_not_raised(tmp_path):
     assert list(stats["failed"]) == ["broken.pdf"]
 
 
-@pytest.mark.xfail(strict=True, reason="product bug: evaluation/custom.py extract_cached writes its pickle cache even "
-                   "when use_cache=False, though server.py relies on that flag to keep the packaged app from writing "
-                   "a cache next to its read-only code")
 def test_no_cache_written_when_caching_is_off(tmp_path):
     import evaluation.custom as custom
 

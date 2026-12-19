@@ -69,15 +69,17 @@ EXTRACT_CACHE = CACHE_DIR.parent / "extract"
 
 
 def extract_cached(p: Path, use_cache: bool) -> list[Piece]:
-    """extract_pieces with a per-file disk cache keyed by path, size and mtime (some PDFs take minutes to parse)."""
+    """extract_pieces with a per-file disk cache keyed by path, size and mtime (some PDFs take minutes to parse).
+    use_cache=False neither reads nor writes it (the packaged app's code folder is read-only)."""
     st = p.stat()
     key = hashlib.sha256(f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:24]
     cache = EXTRACT_CACHE / f"{key}.pkl"
     if use_cache and cache.exists():
         return pickle.loads(cache.read_bytes())
     file_pieces = extract_pieces(p)
-    EXTRACT_CACHE.mkdir(parents=True, exist_ok=True)
-    cache.write_bytes(pickle.dumps(file_pieces))
+    if use_cache:
+        EXTRACT_CACHE.mkdir(parents=True, exist_ok=True)
+        cache.write_bytes(pickle.dumps(file_pieces))
     return file_pieces
 
 
