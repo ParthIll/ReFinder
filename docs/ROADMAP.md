@@ -71,7 +71,7 @@ real files and decides. Tasks become GitHub issues after Andrew has seen this li
 | MM-02 | Docs clean-up (architecture, roadmap, decisions, research) | Andrew | 0 | | in review (PR #5) |
 | MM-03 | Tests and CI on Linux, macOS and Windows | Elliot | 0 | | in review (PR #5) |
 | MM-04 | Keep locations; `match` in results | Sanjay | 0 | MM-01 | in review (PR #5) |
-| MM-05 | Baseline re-measured | Andrew | 0 | | running (sample + OrgSmith here; team corpus needs Andrew's Mac) |
+| MM-05 | Baseline re-measured | Andrew | 0 | | sample + OrgSmith done, unchanged (ITERATIONS.md); team corpus needs Andrew's Mac |
 | MM-06 | Spotlight check script (old and macOS 27) | Andrew | 0 | | written, run on Andrew's Mac |
 | MM-07 | Test-set spec and collection sheet | Parth | 0 | | in review (PR #5) |
 | MM-08 | Bake-off plan with keep rules | Andrew, Parth | 0 | | in review (PR #5) |
