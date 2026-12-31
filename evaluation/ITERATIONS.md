@@ -264,3 +264,22 @@ Andrew's 14k-file index are in copies), and counted words in a second pass over 
 distinct text once and gives copies the same result. Output is identical (vocab, phrase strings, word counts in the
 same order, filter tables, BM25 scores for 50 queries; mdbr-leaf-ir Hit@1 0.652 / 0.623 / 0.870 unchanged).
 Time on the 14k index: 12.3 -> 9.8 s (3 runs each). Runs on every Replace all, Add folder and backend start.
+
+## Baseline re-measured; locations kept (Dec 20, 2026, MM-05)
+Keep rule (written before the run): MM-04 stores piece locations and adds `match` to results but must not move
+ranking, so every accuracy number must be identical before (`ab0fafd`, `main`) and after (this branch).
+Run: `python -m evaluation.api_eval --models leaf-ir --device cpu` (whole-file vector and gte reranker on), Linux
+cloud CPU. Team corpus not run here (its files are on Andrew's Mac).
+
+| Set | Code | Hit@1 | Hit@5 | Hit@10 | MRR | Chunks | Search p50 |
+|---|---|---|---|---|---|---|---|
+| OrgSmith (419) | before | 0.623 | 0.919 | 0.986 | 0.742 | 3,582 | 4.4 s |
+| OrgSmith (419) | after | 0.623 | 0.919 | 0.986 | 0.742 | 3,582 | 4.2 s |
+| Sample (115) | before | 0.870 | 0.983 | 0.991 | 0.926 | 264 | 4.1 s |
+| Sample (115) | after | 0.870 | 0.983 | 0.991 | 0.926 | 264 | 3.8 s |
+
+Kept: identical, and equal to the Nov 13 reference (0.623 / 0.870). Search times are slow because this machine has a
+shared CPU and no GPU; they are not comparable with the Mac numbers above.
+Pitfall found on the way: running the old code through a symlinked `datasets/` folder stops `lab.py` from excluding
+OrgSmith's `TOC.md` and `PERMISSIONS.md` (the exclusion compares unresolved paths). `TOC.md` lists every filename,
+which gave OrgSmith Hit@1 0.630. Use a real folder, not a symlink.

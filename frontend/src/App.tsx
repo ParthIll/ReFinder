@@ -4,7 +4,7 @@ import { open } from '@tauri-apps/plugin-dialog';
 import './App.css';
 import { DocumentView, TextBlocks } from './Preview';
 
-type Result = { path: string; score: number; snippet: string; passage?: string; chunk_id: number | null; modified: number; added: number; size: number; type: string };
+type Result = { path: string; score: number; snippet: string; passage?: string; chunk_id: number | null; match?: { kind: string; page?: number; page_end?: number; slide?: number; row?: number; sheet?: string; paragraph?: number; t_start?: number; t_end?: number; bbox?: number[] } | null; modified: number; added: number; size: number; type: string };
 type App = { path: string; name: string };
 const IS_MAC = /Mac/i.test(navigator.userAgent);
 type DatePreset = 'any' | 'today' | '7d' | '30d' | 'year' | 'custom';

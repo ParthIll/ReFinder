@@ -66,6 +66,9 @@ class SearchResult(BaseModel):
     # The full matched passage (best chunk or paragraph), for highlighting it in the preview.
     passage: str = ""
     chunk_id: int | None
+    # Where in the file it matched: {"kind": "text", "page": 3} (or slide, row, sheet, paragraph...), or
+    # {"kind": "name"} when only the file or folder name matched. None if unknown (index from an older version).
+    match: dict[str, Any] | None = None
     # Unix seconds; "added" is macOS Date Added (falls back to creation time).
     modified: float
     added: float
@@ -196,8 +199,9 @@ def _start_embedding() -> None:
     threading.Thread(target=_embed_in_background, args=(store.generation,), daemon=True).start()
 
 
-def _extract(paths_by_root: dict[int, list[Path]]) -> list[tuple[int, str, list[str]]]:
-    """(root index, absolute path, piece texts) for each file that extracts; failures are left out."""
+def _extract(paths_by_root: dict[int, list[Path]]) -> list[tuple[int, str, list[str], list[dict]]]:
+    """(root index, absolute path, piece texts, piece locations) for each file that extracts; failures are left
+    out."""
     from evaluation.custom import load_corpus
 
     out = []
@@ -206,7 +210,7 @@ def _extract(paths_by_root: dict[int, list[Path]]) -> list[tuple[int, str, list[
         root = Path(roots[r])
         workers = min(8, os.cpu_count() or 1) if len(files) >= PARALLEL_MIN_FILES else 1
         rel, _, pieces, _ = load_corpus(root, workers=workers, files=files, use_cache=USE_EXTRACT_CACHE)
-        out += [(r, str(root / p), [x.text for x in ps]) for p, ps in zip(rel, pieces)]
+        out += [(r, str(root / p), [x.text for x in ps], [x.location for x in ps]) for p, ps in zip(rel, pieces)]
     return out
 
 
@@ -372,10 +376,12 @@ def index_folder(request: IndexRequest) -> IndexResponse:
             raise HTTPException(status_code=400, detail="Folder contains no supported files")
         abs_paths = [str(folder / p) for p in new_paths]
         piece_texts = [[p.text for p in ps] for ps in new_pieces]
+        locations = [[p.location for p in ps] for ps in new_pieces]
         if adding:
-            store.add(folder, abs_paths, piece_texts, whole=request.whole_computer)
+            store.add(folder, abs_paths, piece_texts, whole=request.whole_computer, locations=locations)
         else:
-            store.replace(folder, abs_paths, piece_texts, model_key, whole=request.whole_computer)
+            store.replace(folder, abs_paths, piece_texts, model_key, whole=request.whole_computer,
+                          locations=locations)
         _start_embedding()
         _sync_watching()
     except HTTPException:
