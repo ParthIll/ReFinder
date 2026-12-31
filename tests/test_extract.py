@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import refinder.extract as extract_module
 from evaluation import custom, server
 from evaluation.custom import load_corpus
 from refinder.extract import SUPPORTED_SUFFIXES, UnsupportedFile, _strip_label, extract_pieces, extract_text
@@ -38,6 +39,79 @@ def test_pdf_pieces_have_pages_and_no_labels(corpus):
     assert pieces[0].location["page"] == 1
     assert not any(p.text.startswith("Page ") for p in pieces)
     assert "RESIDENTIAL LEASE AGREEMENT" in extract_text(corpus / "finance/lease_2024.pdf")
+
+
+def write_pdf(path: Path, pages: list[list[str]]) -> None:
+    """A minimal PDF: one text line per string, one page per list (an empty list is a page without text)."""
+    objects = [b"<< /Type /Catalog /Pages 2 0 R >>", b"",
+               b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"]
+    kids = []
+    for lines in pages:
+        text = " ".join(f"1 0 0 1 72 {720 - 14 * i} Tm ({line}) Tj" for i, line in enumerate(lines))
+        content = f"BT /F1 12 Tf {text} ET".encode()
+        objects.append(b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content))
+        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents %d 0 R "
+                       b"/Resources << /Font << /F1 3 0 R >> >> >>" % len(objects))
+        kids.append(b"%d 0 R" % len(objects))
+    objects[1] = b"<< /Type /Pages /Count %d /Kids [%s] >>" % (len(kids), b" ".join(kids))
+    out, offsets = b"%PDF-1.4\n", []
+    for n, body in enumerate(objects, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (n, body)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1) + b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    path.write_bytes(out + b"trailer << /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objects) + 1, xref))
+
+
+# A first page without text, then two sentences, the first one with a word split by a hyphen at the line end.
+PDF_PAGES = [[], ["The quick badger ran across the moun-", "tain road at night.", "Nobody saw it again."]]
+PDF_PIECES = [("The quick badger ran across the moun- tain road at night.", {"piece": 1, "page": 2, "paragraph": 1}),
+              ("Nobody saw it again.", {"piece": 2, "page": 2, "paragraph": 2})]
+
+
+def test_pdf_is_read_without_the_slow_reader(tmp_path, monkeypatch):
+    monkeypatch.setattr(extract_module, "extract", None)
+    write_pdf(tmp_path / "a.pdf", PDF_PAGES)
+    assert [(p.text, p.location) for p in extract_pieces(tmp_path / "a.pdf")] == PDF_PIECES
+
+
+def test_pdf_line_of_spaces_separates_paragraphs(tmp_path):
+    lines = ["Rules for the lab", "Wear goggles", " ", "Opening hours", "Closed on Sunday"]
+    write_pdf(tmp_path / "a.pdf", [lines])
+    assert [p.text for p in extract_pieces(tmp_path / "a.pdf")] == [
+        "Rules for the lab Wear goggles", "Opening hours Closed on Sunday"]
+
+
+def test_pdf_that_pdfium_cannot_read_goes_to_the_team_reader(tmp_path, monkeypatch):
+    def fail(path):
+        raise extract_module.pypdfium2.PdfiumError("Failed to load document")
+
+    monkeypatch.setattr(extract_module.pypdfium2, "PdfDocument", fail)
+    write_pdf(tmp_path / "a.pdf", PDF_PAGES)
+    assert [(p.text, p.location) for p in extract_pieces(tmp_path / "a.pdf")] == PDF_PIECES
+
+
+@pytest.mark.parametrize("position", [float("nan"), float("inf")])
+def test_pdf_with_a_broken_text_position_goes_to_the_team_reader(tmp_path, monkeypatch, position):
+    monkeypatch.setattr(extract_module, "_pdfium_page_text", lambda page: round(position))
+    write_pdf(tmp_path / "a.pdf", PDF_PAGES)
+    assert [(p.text, p.location) for p in extract_pieces(tmp_path / "a.pdf")] == PDF_PIECES
+
+
+def test_long_pdf_is_opened_again_to_free_memory(tmp_path, monkeypatch):
+    opened = []
+    open_pdf = extract_module.pypdfium2.PdfDocument
+    monkeypatch.setattr(extract_module.pypdfium2, "PdfDocument", lambda path: opened.append(path) or open_pdf(path))
+    monkeypatch.setattr(extract_module, "PDF_PAGES_PER_OPEN", 2)
+    write_pdf(tmp_path / "long.pdf", [[f"Text of page {n}."] for n in range(1, 6)])
+    pieces = extract_pieces(tmp_path / "long.pdf")
+    assert [(p.location["page"], p.text) for p in pieces] == [(n, f"Text of page {n}.") for n in range(1, 6)]
+    assert len(opened) == 3
+
+
+def test_pdf_without_any_text_is_empty(tmp_path):
+    write_pdf(tmp_path / "scan.pdf", [[], []])
+    assert extract_pieces(tmp_path / "scan.pdf") == []
 
 
 def test_pptx_pieces_are_slides(corpus):
