@@ -1,5 +1,6 @@
 """Text extraction: every supported type gives pieces, with page/slide/row/sheet locations parsed off the text."""
 
+import importlib
 import pickle
 import subprocess
 import sys
@@ -209,7 +210,29 @@ def test_reader_processes_do_not_load_torch():
 def test_big_folders_get_one_reader_per_core(monkeypatch):
     monkeypatch.setattr(server.os, "cpu_count", lambda: 15)
     assert server._reader_count([Path("a")] * server.PARALLEL_MIN_FILES) == 15
-    assert server._reader_count([Path("a")]) == 1
+
+
+def test_small_folders_with_pdfs_are_read_outside_the_server_process():
+    assert server._reader_count([Path("a.txt"), Path("b.PDF")]) == 1
+    assert server._reader_count([Path("a.txt")]) == 0
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_file_that_crashes_its_reader_fails_alone(tmp_path, monkeypatch, workers):
+    (tmp_path / "crashing_reader.py").write_text(
+        "import os\nfrom refinder.reader import extract_one as read\n\n\ndef extract_one(p, cache_dir):\n"
+        "    if p.stem == 'crash':\n        os._exit(1)\n    return read(p, cache_dir)\n", encoding="utf-8")
+    monkeypatch.syspath_prepend(tmp_path)
+    monkeypatch.setattr(custom, "extract_one", importlib.import_module("crashing_reader").extract_one)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    for name in ("a", "b", "crash", "d", "e"):
+        (docs / f"{name}.txt").write_text(f"text of {name}", encoding="utf-8")
+    progress = []
+    paths, texts, _, stats = load_corpus(docs, use_cache=False, workers=workers, on_progress=lambda *x: progress.append(x))
+    assert paths == ["a.txt", "b.txt", "d.txt", "e.txt"] and texts[2] == "text of d"
+    assert list(stats["failed"]) == ["crash.txt"]
+    assert [n for n, _ in progress] == [1, 2, 3, 4, 5]
 
 
 def test_reader_count_is_capped_on_many_core_machines(monkeypatch):
@@ -226,6 +249,6 @@ def test_parallel_reading_matches_reading_in_process(corpus, monkeypatch):
             super().__init__(workers)
 
     monkeypatch.setattr(futures, "ProcessPoolExecutor", Pool)
-    alone, parallel = (load_corpus(corpus, workers=n, use_cache=False)[:3] for n in (1, 2))
+    alone, parallel = (load_corpus(corpus, workers=n, use_cache=False)[:3] for n in (0, 2))
     assert parallel == alone
     assert started == [2]

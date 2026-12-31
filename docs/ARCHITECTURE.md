@@ -44,8 +44,10 @@ run several Uvicorn workers against the same Chroma folder.
    folder and skips hidden, system, app and dependency folders (`SYSTEM_DIRS`, `PACKAGE_SUFFIXES`), symlinks and
    files over `MAX_FILE_MB = 100`. `mode=add` drops files already indexed.
 3. **Extract.** `custom.load_corpus` calls `extract.extract_pieces` per file (through `refinder/reader.py`), in one
-   process per CPU core, up to `MAX_READERS = 15`, when there are at least `PARALLEL_MIN_FILES = 200` files. Each
-   file becomes a list of `Piece(text, location)`; the extractor's labels ("Page 3 Paragraph 2", "Slide 4",
+   process per CPU core, up to `MAX_READERS = 15`, when there are at least `PARALLEL_MIN_FILES = 200` files. Fewer
+   files are read in the server process, or in one reader process if there are PDFs: `extract._extract_pdf` reads
+   those with PDFium (native code; the team's pypdf reader is the fallback), and a crash there must not end the
+   server. A file that crashes its reader is reported as failed and the others are still read. Each file becomes a list of `Piece(text, location)`; the extractor's labels ("Page 3 Paragraph 2", "Slide 4",
    "Row 12") are parsed into `location` by `extract.LABELS`. Results are cached in `.cache/extract/` by path, size
    and mtime, except in the packaged app or with `REFINDER_EXTRACT_CACHE=0`.
 4. **Locations are dropped.** The server keeps only `p.text` (`server._extract`, line 209; `server.index_folder`,

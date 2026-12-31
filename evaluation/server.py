@@ -229,8 +229,11 @@ def _start_embedding() -> None:
 
 
 def _reader_count(files: list[Path]) -> int:
-    """One reader process per CPU core, up to MAX_READERS, for a big folder, else read in this process."""
-    return min(MAX_READERS, os.cpu_count() or 1) if len(files) >= PARALLEL_MIN_FILES else 1
+    """One reader process per CPU core, up to MAX_READERS, for a big folder. For a small one, 0 (read in this process),
+    or 1 if it has PDFs: their reader is native code, and a crash in it must not end the app."""
+    if len(files) >= PARALLEL_MIN_FILES:
+        return min(MAX_READERS, os.cpu_count() or 1)
+    return int(any(p.suffix.lower() == ".pdf" for p in files))
 
 
 def _extract(paths_by_root: dict[int, list[Path]]) -> list[tuple[int, str, list[str], list[dict]]]:

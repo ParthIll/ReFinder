@@ -136,41 +136,70 @@ def list_files(root: Path, whole_computer: bool = False) -> list[Path]:
     return sorted(found)
 
 
+def _read_in_processes(files: list[Path], workers: int, cache_dir: Path | None,
+                       on_read: Callable[[Path], None]) -> list[tuple[str, object]]:
+    """extract_one for each file, in reader processes. A file that kills its reader (PDFium is native code) breaks the
+    whole pool, so the files not read by then are read again one at a time; one that kills its reader again fails."""
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    from concurrent.futures.process import BrokenProcessPool
+
+    # Biggest files first so one huge PDF doesn't start last and leave the other workers idle.
+    left = sorted(range(len(files)), key=lambda i: -_size(files[i]))
+    done, futures = {}, {}
+    with ProcessPoolExecutor(workers) as pool:
+        try:
+            for i in left:
+                futures[pool.submit(extract_one, files[i], cache_dir)] = i
+        except BrokenProcessPool:
+            pass
+        for future in as_completed(futures):
+            try:
+                done[futures[future]] = future.result()
+            except BrokenProcessPool:
+                continue
+            on_read(files[futures[future]])
+    left = [i for i in left if i not in done]
+    while left:
+        broken = False
+        with ProcessPoolExecutor(1) as pool:
+            while left and not broken:
+                i = left.pop(0)
+                try:
+                    done[i] = pool.submit(extract_one, files[i], cache_dir).result()
+                except BrokenProcessPool as e:
+                    done[i], broken = ("failed", f"{type(e).__name__}: {e}"), True
+                on_read(files[i])
+    return [done[i] for i in range(len(files))]
+
+
 def load_corpus(
-    root: Path, exclude: set[Path] = frozenset(), use_cache: bool = True, workers: int = 1,
+    root: Path, exclude: set[Path] = frozenset(), use_cache: bool = True, workers: int = 0,
     files: list[Path] | None = None, on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[list[str], list[str], list[list[Piece]], dict]:
     """Returns (relative paths, texts, pieces, extraction stats) for every supported file under root.
 
-    workers > 1 extracts files in parallel processes (parsing is CPU-bound and one file at a time otherwise).
+    workers extracts files in that many processes (parsing is CPU-bound); 0 reads them one at a time in this process.
     on_progress(files read, bytes read) is called after each file.
     """
     paths, texts, pieces, skipped, empty, failed = [], [], [], Counter(), [], {}
     t0 = time.perf_counter()
     files = [p for p in (list_files(root) if files is None else files) if p.resolve() not in exclude]
     cache_dir = EXTRACT_CACHE if use_cache else None
-    if workers > 1:
-        from concurrent.futures import ProcessPoolExecutor, as_completed
+    n = n_bytes = 0
 
-        with ProcessPoolExecutor(workers) as pool:
-            # Biggest files first so one huge PDF doesn't start last and leave the other workers idle.
-            order = sorted(range(len(files)), key=lambda i: -_size(files[i]))
-            futures = {pool.submit(extract_one, files[i], cache_dir): i for i in order}
-            done, n_bytes = {}, 0
-            for n, future in enumerate(as_completed(futures), 1):
-                i = futures[future]
-                done[i] = future.result()
-                n_bytes += _size(files[i])
-                if on_progress:
-                    on_progress(n, n_bytes)
-        results = [done[i] for i in range(len(files))]
+    def on_read(p: Path) -> None:
+        nonlocal n, n_bytes
+        n, n_bytes = n + 1, n_bytes + _size(p)
+        if on_progress:
+            on_progress(n, n_bytes)
+
+    if workers:
+        results = _read_in_processes(files, workers, cache_dir, on_read)
     else:
-        results, n_bytes = [], 0
-        for n, p in enumerate(files, 1):
+        results = []
+        for p in files:
             results.append(extract_one(p, cache_dir))
-            n_bytes += _size(p)
-            if on_progress:
-                on_progress(n, n_bytes)
+            on_read(p)
     for p, (status, result) in zip(files, results):
         rel = p.relative_to(root).as_posix()
         if status == "unsupported":
@@ -724,7 +753,8 @@ def main() -> None:
                     help="embed at most this many chunks per file (BM25 still sees all text); 0 = no cap")
     ap.add_argument("--fp16", action="store_true", help="run the embedding model in half precision (GPU/MPS only)")
     ap.add_argument("--overlap", type=int, default=CHUNK_OVERLAP, help="tokens carried over between chunks")
-    ap.add_argument("--workers", type=int, default=1, help="extract files in this many parallel processes")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="extract files in this many parallel processes (0: in this one)")
     ap.add_argument("--fresh-embed", action="store_true",
                     help="re-embed even if cached (times indexing) but reuse cached text extraction")
     ap.add_argument("--fresh", action="store_true",
