@@ -124,8 +124,9 @@ Dates and sizes are not stored: `_set_keyword` reads them from disk (`file_meta`
      - `dense`: `_dense_ranking` (best chunk per file among the 400 nearest chunks), or `_dense_ranking_plus` for
        specs with `file_vector` or `reranker`
    - `ChromaIndex.fuse`: `W_NAME * name ** NAME_POW + W_PHRASE * phrase + w_kw / (60 + BM25 rank) +
-     W_DENSE / (60 + dense rank)`. `W_NAME = 0.05`, `W_PHRASE = 0.03`, `W_DENSE = 1`, `NAME_POW = 2` (1 for queries
-     of 3 words or fewer), `RRF_K = 60`, `w_kw` from the spec.
+     W_DENSE / (60 + dense rank) + W_SURE * sure`. `W_NAME = 0.05`, `W_PHRASE = 0.03`, `W_DENSE = 1`,
+     `W_SURE = 0.01`, `NAME_POW = 2` (1 for queries of 3 words or fewer), `RRF_K = 60`, `w_kw` from the spec. `sure`
+     is 1 for the reranker's first file (and its exact ties) when it leads the next one by `SURE_MARGIN = 0.02`.
    - query hints add `W_META_TYPE = 0.03`, `W_META_DATE = 0.02`, and `W_RECENT = 0.06` decayed over 60 days, only
      to files that already score. Measured when added: team Hit@1 0.516 -> 0.520, sample 0.870 -> 0.878.
    - score is scaled to 0-1 by the best possible fused score.

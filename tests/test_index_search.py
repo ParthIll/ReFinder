@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from conftest import build_index, query, read_folder
-from evaluation.database import ChromaIndex, Filters
+from evaluation.database import RRF_K, W_DENSE, W_NAME, W_SURE, ChromaIndex, Filters
 
 
 def rel(index, hits) -> list[str]:
@@ -155,6 +155,55 @@ def test_file_vector_and_reranker_model(tmp_path, corpus, fake_embedder):
     assert store.files.count() == store.live_count()
     assert query(store, fake_embedder, "crocodiles at the river crossing")[0] == "talks/migration_talk.pptx"
     assert query(store, fake_embedder, "kayaks Lake Travis")[0] == "mail/kayak_rental.eml"
+
+
+class LeadingReranker:
+    """Scores texts with "crocodiles" in them `lead` above all others, which tie."""
+    lead = 0.0
+
+    def predict(self, pairs, **kwargs):
+        return [0.5 + self.lead * ("crocodiles" in text.lower()) for _, text in pairs]
+
+
+def test_sure_reranker_choice_beats_partial_name_match(tmp_path, corpus, fake_embedder):
+    """The reranker's first file gets W_SURE only if it leads by SURE_MARGIN; a full filename match still wins."""
+    store = ChromaIndex(tmp_path / "db-sure")
+    build_index(store, corpus, fake_embedder, model_key="leaf-ir")
+
+    reranker = store._rerankers[store.spec().reranker] = LeadingReranker()
+    text = "kayak rental booking where crocodiles wait"
+    reranker.lead = 0.01  # first, but not by enough
+    assert query(store, fake_embedder, text)[0] == "mail/kayak_rental.eml"
+    reranker.lead = 0.03
+    assert query(store, fake_embedder, text)[0] == "talks/migration_talk.pptx"
+    assert query(store, fake_embedder, "banana bread")[0] == "personal/recipes/banana_bread.md"
+
+
+def test_sure_bonus_goes_to_every_exact_tie(tmp_path, corpus, fake_embedder):
+    """Two copies of the reranker's first file tie exactly: both are sure choices, not rivals that cancel the lead."""
+    (corpus / "copy").mkdir()
+    shutil.copy2(corpus / "talks/migration_talk.pptx", corpus / "copy/migration_talk.pptx")
+    store = ChromaIndex(tmp_path / "db-sure-tie")
+    build_index(store, corpus, fake_embedder, model_key="leaf-ir")
+    reranker = store._rerankers[store.spec().reranker] = LeadingReranker()
+    reranker.lead = 0.03
+    top = query(store, fake_embedder, "kayak rental booking where crocodiles wait")[:2]
+    assert set(top) == {"talks/migration_talk.pptx", "copy/migration_talk.pptx"}
+
+
+def test_displayed_score_counts_the_sure_bonus(tmp_path, corpus, fake_embedder):
+    """The 0-1 score is a share of the best possible one, which includes W_SURE when a file got it."""
+    store = ChromaIndex(tmp_path / "db-sure-score")
+    build_index(store, corpus, fake_embedder, model_key="leaf-ir")
+    reranker = store._rerankers[store.spec().reranker] = LeadingReranker()
+    text = "kayak rental booking where crocodiles wait"
+    vec = fake_embedder.encode_query(text)
+    for lead, bonus in ((0.0, 0.0), (0.03, W_SURE)):
+        reranker.lead = lead
+        w_kw = store.spec().w_kw
+        fused = store.fuse(store.signals(text, vec), len(store.manifest["paths"]), w_kw=w_kw).max()
+        best = W_NAME + (w_kw + W_DENSE) / (RRF_K + 1) + bonus
+        assert store.search(text, vec)[0]["score"] == pytest.approx(fused / best)
 
 
 def test_new_index_cancels_running_embed(index, fake_embedder, corpus):

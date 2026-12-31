@@ -417,3 +417,8 @@ shared CPU and no GPU; they are not comparable with the Mac numbers above.
 Pitfall found on the way: running the old code through a symlinked `datasets/` folder stops `lab.py` from excluding
 OrgSmith's `TOC.md` and `PERMISSIONS.md` (the exclusion compares unresolved paths). `TOC.md` lists every filename,
 which gave OrgSmith Hit@1 0.630. Use a real folder, not a symlink.
+
+# Bonus for a sure reranker choice (Dec 31, 2026)
+The app now adds `W_SURE` to the reranker's first file when it leads by `SURE_MARGIN` or more. `search_lab.py` builds
+its own "shipped" ranking without this bonus, so its results, and those of `reranker_check.py`, which uses it, no
+longer match the app; use `evaluation/score.py` to score the app.
