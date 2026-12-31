@@ -1,9 +1,14 @@
 """Text extraction: every supported type gives pieces, with page/slide/row/sheet locations parsed off the text."""
 
+import pickle
+import subprocess
+import sys
+from concurrent import futures
 from pathlib import Path
 
 import pytest
 
+from evaluation import custom, server
 from evaluation.custom import load_corpus
 from refinder.extract import SUPPORTED_SUFFIXES, UnsupportedFile, extract_pieces, extract_text
 
@@ -87,9 +92,40 @@ def test_corrupt_file_is_reported_not_raised(tmp_path):
 
 
 def test_no_cache_written_when_caching_is_off(tmp_path):
-    import evaluation.custom as custom
-
     (tmp_path / "docs").mkdir()
     (tmp_path / "docs/a.txt").write_text("some text", encoding="utf-8")
     load_corpus(tmp_path / "docs", use_cache=False)
     assert not custom.EXTRACT_CACHE.exists()  # conftest points EXTRACT_CACHE at an unused tmp folder
+
+
+def test_reader_processes_do_not_load_torch():
+    """Loading torch in every reader process added seconds before the first file was read."""
+    code = ("import pickle, sys; pickle.loads(bytes.fromhex(sys.argv[1])); "
+            "assert not {'torch', 'evaluation.custom'} & set(sys.modules)")
+    submitted = pickle.dumps(custom.extract_one).hex()  # what load_corpus sends to its readers
+    assert subprocess.run([sys.executable, "-c", code, submitted], cwd=Path(__file__).parent.parent).returncode == 0
+
+
+def test_big_folders_get_one_reader_per_core(monkeypatch):
+    monkeypatch.setattr(server.os, "cpu_count", lambda: 15)
+    assert server._reader_count([Path("a")] * server.PARALLEL_MIN_FILES) == 15
+    assert server._reader_count([Path("a")]) == 1
+
+
+def test_reader_count_is_capped_on_many_core_machines(monkeypatch):
+    monkeypatch.setattr(server.os, "cpu_count", lambda: 64)
+    assert server._reader_count([Path("a")] * server.PARALLEL_MIN_FILES) == server.MAX_READERS == 15
+
+
+def test_parallel_reading_matches_reading_in_process(corpus, monkeypatch):
+    started = []
+
+    class Pool(futures.ProcessPoolExecutor):
+        def __init__(self, workers):
+            started.append(workers)
+            super().__init__(workers)
+
+    monkeypatch.setattr(futures, "ProcessPoolExecutor", Pool)
+    alone, parallel = (load_corpus(corpus, workers=n, use_cache=False)[:3] for n in (1, 2))
+    assert parallel == alone
+    assert started == [2]

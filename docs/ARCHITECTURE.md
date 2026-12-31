@@ -43,11 +43,11 @@ run several Uvicorn workers against the same Chroma folder.
 2. **List files.** `custom.list_files`. A normal folder takes every file under it. `whole_computer` walks the home
    folder and skips hidden, system, app and dependency folders (`SYSTEM_DIRS`, `PACKAGE_SUFFIXES`), symlinks and
    files over `MAX_FILE_MB = 100`. `mode=add` drops files already indexed.
-3. **Extract.** `custom.load_corpus` calls `extract.extract_pieces` per file, in up to 8 processes when there are
-   at least `PARALLEL_MIN_FILES = 200` files. Each file becomes a list of `Piece(text, location)`; the extractor's
-   labels ("Page 3 Paragraph 2", "Slide 4", "Row 12") are parsed into `location` by `extract.LABELS`. Results are
-   cached in `.cache/extract/` by path, size and mtime, except in the packaged app or with
-   `REFINDER_EXTRACT_CACHE=0`.
+3. **Extract.** `custom.load_corpus` calls `extract.extract_pieces` per file (through `refinder/reader.py`), in one
+   process per CPU core, up to `MAX_READERS = 15`, when there are at least `PARALLEL_MIN_FILES = 200` files. Each
+   file becomes a list of `Piece(text, location)`; the extractor's labels ("Page 3 Paragraph 2", "Slide 4",
+   "Row 12") are parsed into `location` by `extract.LABELS`. Results are cached in `.cache/extract/` by path, size
+   and mtime, except in the packaged app or with `REFINDER_EXTRACT_CACHE=0`.
 4. **Locations are dropped.** The server keeps only `p.text` (`server._extract`, line 209; `server.index_folder`,
    line 374). The manifest stores plain strings. Being changed under MM-04.
 5. **Keyword stage.** `ChromaIndex.replace` or `ChromaIndex.add` calls `_set_keyword`, which builds BM25 over each

@@ -39,11 +39,9 @@ measured one query at a time like a user typing into the search box.
 
 import argparse
 import csv
-import hashlib
 import itertools
 import json
 import os
-import pickle
 import random
 import sys
 import time
@@ -57,7 +55,8 @@ import Stemmer
 
 from evaluation.common import CACHE_DIR, CHUNKING, READING_CODE, REPO_ROOT, RESULTS_DIR, chunk_corpus, embed_corpus
 from refinder.embedder import CHUNK_OVERLAP, DEFAULT_MODEL, Embedder, pick_device
-from refinder.extract import Piece, UnsupportedFile, describe_location, extract_pieces, pieces_from_text
+from refinder.extract import Piece, describe_location, pieces_from_text
+from refinder.reader import extract_one
 from refinder.tree import VectorTree
 
 KS = (1, 5, 10)
@@ -69,39 +68,6 @@ LATENCY_RUNS = 200
 # The desktop app passes a per-user data folder; its own code folder may be read-only.
 EXTRACT_CACHE = (Path(os.environ["REFINDER_DATA_DIR"]) / "extract_cache" if os.environ.get("REFINDER_DATA_DIR")
                  else CACHE_DIR.parent / f"extract-{READING_CODE}")
-
-
-def extract_cached(p: Path, use_cache: bool) -> list[Piece]:
-    """extract_pieces with a per-file disk cache keyed by path, size and mtime (some PDFs take minutes to parse).
-    use_cache=False neither reads nor writes it (the packaged app's code folder is read-only)."""
-    st = p.stat()
-    key = hashlib.sha256(f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:24]
-    cache = EXTRACT_CACHE / f"{key}.pkl"
-    if use_cache and cache.exists():
-        try:
-            return pickle.loads(cache.read_bytes())
-        except Exception:  # damaged entry: read the file again
-            pass
-    file_pieces = extract_pieces(p)
-    if use_cache:
-        try:  # the cache only saves time, so a full or read-only disk must not make the file fail
-            EXTRACT_CACHE.mkdir(parents=True, exist_ok=True)
-            tmp = cache.with_suffix(f".{os.getpid()}.tmp")  # write then rename: quitting midway leaves no half entry
-            tmp.write_bytes(pickle.dumps(file_pieces))
-            os.replace(tmp, cache)
-        except OSError:
-            pass
-    return file_pieces
-
-
-def _extract_one(p: Path, use_cache: bool) -> tuple[str, object]:
-    """extract_cached as (status, result), so it can run in a worker process."""
-    try:
-        return "ok", extract_cached(p, use_cache)
-    except UnsupportedFile:
-        return "unsupported", None
-    except Exception as e:  # corrupt PDF, password-protected docx, ...
-        return "failed", f"{type(e).__name__}: {e}"
 
 
 # Folders never worth searching when indexing a whole home folder: apps, OS/app data, caches, code dependencies.
@@ -182,13 +148,14 @@ def load_corpus(
     paths, texts, pieces, skipped, empty, failed = [], [], [], Counter(), [], {}
     t0 = time.perf_counter()
     files = [p for p in (list_files(root) if files is None else files) if p.resolve() not in exclude]
+    cache_dir = EXTRACT_CACHE if use_cache else None
     if workers > 1:
         from concurrent.futures import ProcessPoolExecutor, as_completed
 
         with ProcessPoolExecutor(workers) as pool:
             # Biggest files first so one huge PDF doesn't start last and leave the other workers idle.
             order = sorted(range(len(files)), key=lambda i: -_size(files[i]))
-            futures = {pool.submit(_extract_one, files[i], use_cache): i for i in order}
+            futures = {pool.submit(extract_one, files[i], cache_dir): i for i in order}
             done, n_bytes = {}, 0
             for n, future in enumerate(as_completed(futures), 1):
                 i = futures[future]
@@ -200,7 +167,7 @@ def load_corpus(
     else:
         results, n_bytes = [], 0
         for n, p in enumerate(files, 1):
-            results.append(_extract_one(p, use_cache))
+            results.append(extract_one(p, cache_dir))
             n_bytes += _size(p)
             if on_progress:
                 on_progress(n, n_bytes)
