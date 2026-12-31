@@ -108,6 +108,7 @@ def _pdfium_page_text(page: pypdfium2.PdfPage) -> str:
         if (pdfium_c.FPDFPageObj_GetType(obj) == pdfium_c.FPDF_PAGEOBJ_TEXT
                 and pdfium_c.FPDFPageObj_GetBounds(obj, left, bottom, right, top)
                 and pdfium_c.FPDFPageObj_GetMatrix(obj, matrix)):
+            # Text made only of spaces has zero height.
             (empty if top.value == bottom.value else visible).add(round(matrix.f))
     blank = empty - visible
     if not blank:
@@ -128,7 +129,7 @@ def _pdfium_page_text(page: pypdfium2.PdfPage) -> str:
 def _extract_pdf(path: Path) -> list[str]:
     """Same labelled paragraphs as the team's PDF reader, from PDFium (C++) instead of pypdf (pure Python, many times
     slower). Pages without text (scans) give nothing. A file PDFium can't read goes to the team's reader."""
-    pages, count = [], 1
+    pages, count = [], 1  # 1 only forces the first open; the real count is read there
     try:
         with _pdfium_lock:
             while len(pages) < count:

@@ -150,7 +150,7 @@ def _read_in_processes(files: list[Path], workers: int, cache_dir: Path | None,
         try:
             for i in left:
                 futures[pool.submit(extract_one, files[i], cache_dir)] = i
-        except BrokenProcessPool:
+        except BrokenProcessPool:  # a reader died before all files were handed out; those files are read again below
             pass
         for future in as_completed(futures):
             try:

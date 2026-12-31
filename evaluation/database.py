@@ -164,7 +164,7 @@ SIZE_PENALTY = 0.02  # ... and lose this x log(how far over) from their score
 FILE_CANDIDATES = 100  # files fetched by whole-file vector, besides those of the nearest chunks
 RERANK_DEPTH = 30  # nearest chunks the cross-encoder re-scores
 SURE_MARGIN = 0.02  # reranker score (0-1) its first file must lead the next one by to count as a sure choice ...
-W_SURE = 0.01  # ... and what that adds to its final score: beats a partly matching filename, not a full one
+W_SURE = 0.01  # ... and what that adds to its final score: about a filename holding 45% of a long query's words
 _WORD = re.compile(r"[a-z0-9]+")
 _NAME_BREAKS = re.compile(rf"[\s{re.escape(string.punctuation)}]+")  # not \W, which splits decomposed accents
 _STOP = set(STOPWORDS_EN)
@@ -731,6 +731,7 @@ class ChromaIndex:
         """(doc_id, chunk text, chunk index) of each file's best chunk, best file first. With `allowed` (a file
         mask), only those files' chunks are searched, so a narrow filter still gets meaning-based matches.
         A `sure` list is filled with the reranker's first file (and its exact ties) when it is sure of it."""
+        # `sure` is filled in place because returning a pair would break search_lab.py, which must not change.
         spec = self.spec()
         if spec.file_vector or spec.reranker:
             return self._dense_ranking_plus(spec, query, query_vec, allowed, sure)
@@ -749,8 +750,7 @@ class ChromaIndex:
         return best
 
     def _dense_ranking_plus(self, spec: models.ModelSpec, query: str, query_vec: np.ndarray | None,
-                            allowed: np.ndarray | None,
-                            sure: list[int] | None = None) -> list[tuple[int, str, int]]:
+                            allowed: np.ndarray | None, sure: list[int] | None) -> list[tuple[int, str, int]]:
         """Meaning ranking for models with file_vector / reranker. Files found only by their whole-file vector come
         back with empty chunk text (search then shows a keyword snippet for them)."""
         n = self.count()

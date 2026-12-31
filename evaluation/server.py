@@ -26,7 +26,7 @@ from evaluation.database import SNIPPET_CHARS, Cancelled, ChromaIndex, Filters, 
 from evaluation.watcher import FolderWatcher
 from refinder import models
 
-# Process start-up costs a few seconds, so small folders extract in-process.
+# Smaller folders don't need a pool of reader processes (see _reader_count).
 PARALLEL_MIN_FILES = 200
 MAX_READERS = 15  # most reader processes at once; more were never measured
 # Text already read is reused, so quitting while a big folder is being read doesn't start over next time.

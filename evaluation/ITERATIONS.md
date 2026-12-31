@@ -418,10 +418,78 @@ Pitfall found on the way: running the old code through a symlinked `datasets/` f
 OrgSmith's `TOC.md` and `PERMISSIONS.md` (the exclusion compares unresolved paths). `TOC.md` lists every filename,
 which gave OrgSmith Hit@1 0.630. Use a real folder, not a symlink.
 
-# Bonus for a sure reranker choice (Dec 31, 2026)
-The app now adds `W_SURE` to the reranker's first file when it leads by `SURE_MARGIN` or more. `search_lab.py` builds
-its own "shipped" ranking without this bonus, so its results, and those of `reranker_check.py`, which uses it, no
-longer match the app; use `evaluation/score.py` to score the app.
+# Self-improvement loop (Dec 31, 2026)
+Goal: more right files in first place and faster indexing, without losing filename, phrase and other lookups.
+`python -m evaluation.score` (accuracy) and `python -m evaluation.speed` (indexing), leaf-ir with the gte reranker,
+this Mac. Baseline = commit `8f258f5`. The check set is a held-out set of searches, looked at only a few times. Ranges
+in brackets are 90% bootstrap ranges. "Lookups" are the generated name, typo, phrase, folder, type, latest and date
+searches, pooled.
 
-The reranker now also reads each file's name above its chunk text. `search_lab.py` picks up the names automatically
-but still lacks the bonus. The public sets in `reranker_check.py` and `beir.py` rerank text only and show no names.
+## Result
+
+| | Baseline | Final (all five changes) |
+|---|---|---|
+| Hit@1 team | 0.654 | **0.689** |
+| Hit@1 OrgSmith | 0.623 | **0.716** |
+| Hit@1 sample | 0.878 | **0.965** |
+| Hit@1 FinanceBench | 0.324 | **0.360** |
+| Hit@1 average of the four | 0.620 | **0.6825** (+6.3 points, +4.3 to +8.5) |
+| Hit@5 / Hit@10 average | | 0.874 / 0.931 |
+| Hit@1 check set | 0.704 | **0.844** |
+| Hit@1 lookups | 0.946 | 0.946 |
+| Typical search | 0.42-0.66 s | 0.43-0.67 s |
+| Indexing, team folder | 27.5 s | **7.8 s** |
+| Indexing, all four sets | 225.9 s | **45.3 s** (read 18.0, keyword index 10.0, embed 17.0) |
+
+## Kept: search
+Changes in Hit@1 points as team / OrgSmith / sample / FinanceBench.
+- **Sure-reranker bonus.** `W_SURE` (0.01) is added when the reranker's first file leads its second by `SURE_MARGIN`
+  (0.02) or more. Alone: +1.8 / +8.4 / +7.8 / -1.3, average +4.2 (+2.7 to +5.6), check set 0.806. The two settings were
+  first chosen on all four sets. A fixed grid afterwards (margin 0.01, 0.02, 0.03, 0.05 x bonus 0.005, 0.01, 0.015),
+  picked on three sets and scored on the fourth, gave +2.1 held out, so expect less than +4.2 on new files. A bigger
+  bonus, or forcing the file into first place, broke lookups.
+- **The reranker reads the file's name.** The cleaned filename is a first line above each chunk. It is never embedded.
+  Alone: +0.5 / +0.5 / +1.7 / +7.3, average +2.5 (+1.4 to +3.7). Most of it is picking the right year of the same
+  company. Adding the parent folder gained nothing. Stress test with a meaningless name line on public sets: about 1
+  point of Hit@1 lost on SciFact, NFCorpus and FiQA (nDCG@10 -0.001 / -0.005 / -0.001). Copies of a file share their
+  best reranker score, whatever their names.
+- Both together: +4.0 / +9.3 / +8.7 / +7.6, average +7.4 (+5.5 to +9.3), check set 0.838.
+
+## Kept: indexing
+- **Light reader processes**, without torch, one per core up to 15: all four sets 127.9 s. That run also had a garbage
+  collector setting, dropped later because its gain was not proven.
+- **Spreadsheets read in one pass**: one file 13.3 s -> 0.2 s. A shortcut for pypdf's font tables was kept at first and
+  dropped when PDFium came in.
+- With these two and the sure bonus: team 14.0 s, all four sets 132.4 s. Text and vectors identical to the baseline.
+- **PDFs read with PDFium** (pypdfium2) instead of pypdf, with pypdf as the fallback. PDFium drops lines made only of
+  spaces, so an empty line is put back there; without it paragraphs merged and team lost 1.5 points. The document is
+  opened again every 50 pages to free memory (one textbook: peak 2.5 GB -> 0.4 GB). A file that crashes its reader
+  fails alone. Accuracy of this change alone: team -0.5, FinanceBench +1.1, phrase lookups -3.4 (7 of the 8 lost
+  phrases hold a word the old reader glued together or split wrongly).
+- PDFium cost some accuracy on top of the two search changes: FinanceBench -4.0 (11 searches won, 17 lost), team -0.5,
+  average -1.1 (-2.7 to +0.5), check set +0.6. Kept for the speed.
+
+## Tried and not kept
+- Order guard, "never rank a file below one it beats in both the keyword and the reranker list": average +5.9,
+  OrgSmith +16.7, but filename searches with one extra word fell from 99 to 76 in a simulation. Softer versions added
+  at most +1.3.
+- Reranker also reads each top file's best keyword passage: +0.8 at best. It lifts wrong files nearly as often.
+- Reranker reads neighbouring chunks: +0.57 at best, and reranker time went from 0.35 to 0.62 s.
+- PDFium without the empty-line fix: team -1.5.
+- Bundle of the three near-misses: keyword passages for the top 10 keyword files, each reranked chunk read with its
+  next chunk, and the order guard (only for files with a name share of 0.5 or more), on top of the two search changes
+  with the old PDF reader. By rule never a candidate to keep. Against the two search changes: Hit@1 team 0.0 (34 won,
+  34 lost), OrgSmith +2.9, sample +2.6, FinanceBench +0.7, average +1.5 (-0.2 to +3.2). Team Hit@5 -1.2, FinanceBench
+  Hit@5 +4.7 and Hit@10 +8.4. Typical team search 0.975 s against 0.453 s (30 searches, nothing else running). Fails on
+  the average gain (under 2 points), team Hit@5 and search time. Check set not scored.
+
+## Notes
+- `search_lab.py` builds its own "shipped" ranking. It picks up the names automatically but lacks the sure bonus, so
+  its results, and those of `reranker_check.py`, which uses it, no longer match the app. Use `evaluation/score.py`.
+- The public sets in `reranker_check.py` and `beir.py` rerank text only and show no names.
+
+## Open
+- The packaged app must bundle PDFium's library. `packaging/build_backend.sh` doesn't name pypdfium2; not tested.
+- After a reader crash, the files not read yet are read one at a time, so a big folder gets slow.
+- Searching while 15 readers run is about 30% slower: 0.58 s against 0.45 s (median of the same 20 team searches,
+  while the 1,373 files of all four sets were being read). Not measured during embedding.

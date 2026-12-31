@@ -53,6 +53,19 @@ def test_models(client):
 
 # ---------------------------------------------------------------- indexing and status
 
+def test_new_folders_and_updates_use_the_reader_count(client, server, corpus, monkeypatch):
+    from evaluation import custom
+
+    used, load = [], custom.load_corpus
+    monkeypatch.setattr(custom, "load_corpus",
+                        lambda *args, workers, **kwargs: used.append(workers) or load(*args, **kwargs))
+    monkeypatch.setattr(server, "_reader_count", lambda files: 1000 + len(files))
+    assert client.post("/index", json={"folder": str(corpus), "mode": "replace"}).status_code == 200
+    wait_idle(client)
+    server._extract({0: [corpus / "notes/telescope.txt"]})
+    assert used == [1014, 1001]
+
+
 def test_index_replace_then_status(client, corpus):
     r = client.post("/index", json={"folder": str(corpus), "mode": "replace"})
     assert r.status_code == 200, r.text

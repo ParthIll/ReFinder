@@ -5,6 +5,7 @@ import pickle
 import subprocess
 import sys
 from concurrent import futures
+from concurrent.futures.process import BrokenProcessPool
 from datetime import datetime
 from pathlib import Path
 
@@ -208,8 +209,8 @@ def test_reader_processes_do_not_load_torch():
 
 
 def test_big_folders_get_one_reader_per_core(monkeypatch):
-    monkeypatch.setattr(server.os, "cpu_count", lambda: 15)
-    assert server._reader_count([Path("a")] * server.PARALLEL_MIN_FILES) == 15
+    monkeypatch.setattr(server.os, "cpu_count", lambda: 10)
+    assert server._reader_count([Path("a")] * server.PARALLEL_MIN_FILES) == 10
 
 
 def test_small_folders_with_pdfs_are_read_outside_the_server_process():
@@ -233,6 +234,21 @@ def test_file_that_crashes_its_reader_fails_alone(tmp_path, monkeypatch, workers
     assert paths == ["a.txt", "b.txt", "d.txt", "e.txt"] and texts[2] == "text of d"
     assert list(stats["failed"]) == ["crash.txt"]
     assert [n for n, _ in progress] == [1, 2, 3, 4, 5]
+
+
+def test_reader_that_dies_while_files_are_handed_out(corpus, monkeypatch):
+    submitted = []
+
+    class Pool(futures.ProcessPoolExecutor):
+        def submit(self, *args):
+            submitted.append(args)
+            if len(submitted) == 4:
+                raise BrokenProcessPool("a reader died")
+            return super().submit(*args)
+
+    alone = load_corpus(corpus, use_cache=False)[:3]
+    monkeypatch.setattr(futures, "ProcessPoolExecutor", Pool)
+    assert load_corpus(corpus, workers=2, use_cache=False)[:3] == alone
 
 
 def test_reader_count_is_capped_on_many_core_machines(monkeypatch):
