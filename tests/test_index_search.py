@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from conftest import build_index, query, read_folder
+from conftest import FakeCrossEncoder, build_index, query, read_folder
 from evaluation.database import RRF_K, W_DENSE, W_NAME, W_SURE, ChromaIndex, Filters
 
 
@@ -191,6 +191,35 @@ def test_sure_bonus_goes_to_every_exact_tie(tmp_path, corpus, fake_embedder):
     assert set(top) == {"talks/migration_talk.pptx", "copy/migration_talk.pptx"}
 
 
+def test_renamed_copies_tie_for_the_reranker(tmp_path, corpus, fake_embedder):
+    """The reranker reads names, but copies with different names still share a score: same rank, both sure."""
+    shutil.copy2(corpus / "talks/migration_talk.pptx", corpus / "talks/herds.pptx")
+    store = ChromaIndex(tmp_path / "db-renamed")
+    build_index(store, corpus, fake_embedder, model_key="leaf-ir")
+
+    class NameReranker(LeadingReranker):
+        liked = ""
+
+        def predict(self, pairs, **kwargs):
+            return [s + 0.01 * t.startswith(self.liked + "\n") for s, (_, t) in zip(super().predict(pairs), pairs)]
+
+    reranker = store._rerankers[store.spec().reranker] = NameReranker()
+    reranker.lead = 0.03
+    text = "kayak rental booking where crocodiles wait"
+    copies = {store.path_id(str(corpus / "talks" / n)) for n in ("migration_talk.pptx", "herds.pptx")}
+    orders = []
+    for reranker.liked in ("migration talk", "herds"):
+        sig = store.signals(text, fake_embedder.encode_query(text))
+        assert set(sig["sure"]) == copies
+        orders.append([d for d, _, _ in sig["dense"]])
+    assert orders[0] == orders[1]  # a split rank would put the liked name first
+
+
+def test_shown_name_keeps_accents(index):
+    index.manifest["paths"][0] = "/files/Re\u0301sume\u0301_final-v2.pdf"  # accents as separate marks
+    assert index._shown_name(0) == "Re\u0301sume\u0301 final v2"
+
+
 def test_displayed_score_counts_the_sure_bonus(tmp_path, corpus, fake_embedder):
     """The 0-1 score is a share of the best possible one, which includes W_SURE when a file got it."""
     store = ChromaIndex(tmp_path / "db-sure-score")
@@ -204,6 +233,18 @@ def test_displayed_score_counts_the_sure_bonus(tmp_path, corpus, fake_embedder):
         fused = store.fuse(store.signals(text, vec), len(store.manifest["paths"]), w_kw=w_kw).max()
         best = W_NAME + (w_kw + W_DENSE) / (RRF_K + 1) + bonus
         assert store.search(text, vec)[0]["score"] == pytest.approx(fused / best)
+
+
+def test_reranker_reads_file_names_but_embedder_does_not(tmp_path, corpus, fake_embedder, monkeypatch):
+    store = ChromaIndex(tmp_path / "db-leaf")
+    build_index(store, corpus, fake_embedder, model_key="leaf-ir")
+    read = []
+    monkeypatch.setattr(FakeCrossEncoder, "predict",
+                        lambda self, pairs, **kwargs: read.extend(t for _, t in pairs) or [0.0] * len(pairs))
+    query(store, fake_embedder, "sprocket flange gasket")
+    embedded = store.collection.get(where={"path": str(corpus / "data/warehouse_stock.xlsx")})["documents"]
+    assert embedded and all(f"warehouse stock\n{text}" in read for text in embedded)
+    assert not any("warehouse" in text for text in embedded)
 
 
 def test_new_index_cancels_running_embed(index, fake_embedder, corpus):

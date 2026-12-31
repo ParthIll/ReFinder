@@ -422,3 +422,6 @@ which gave OrgSmith Hit@1 0.630. Use a real folder, not a symlink.
 The app now adds `W_SURE` to the reranker's first file when it leads by `SURE_MARGIN` or more. `search_lab.py` builds
 its own "shipped" ranking without this bonus, so its results, and those of `reranker_check.py`, which uses it, no
 longer match the app; use `evaluation/score.py` to score the app.
+
+The reranker now also reads each file's name above its chunk text. `search_lab.py` picks up the names automatically
+but still lacks the bonus. The public sets in `reranker_check.py` and `beir.py` rerank text only and show no names.

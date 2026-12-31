@@ -30,6 +30,7 @@ import ctypes.util
 import json
 import os
 import re
+import string
 import sys
 import threading
 import time
@@ -165,6 +166,7 @@ RERANK_DEPTH = 30  # nearest chunks the cross-encoder re-scores
 SURE_MARGIN = 0.02  # reranker score (0-1) its first file must lead the next one by to count as a sure choice ...
 W_SURE = 0.01  # ... and what that adds to its final score: beats a partly matching filename, not a full one
 _WORD = re.compile(r"[a-z0-9]+")
+_NAME_BREAKS = re.compile(rf"[\s{re.escape(string.punctuation)}]+")  # not \W, which splits decomposed accents
 _STOP = set(STOPWORDS_EN)
 
 
@@ -785,11 +787,15 @@ class ChromaIndex:
                     from refinder.embedder import pick_device
 
                     self._rerankers[spec.reranker] = CrossEncoder(spec.reranker, device=pick_device())
-                ce = self._rerankers[spec.reranker].predict([(query, text) for _, text, _, _ in top],
-                                                            show_progress_bar=False)
+                ce = self._rerankers[spec.reranker].predict(
+                    [(query, f"{self._shown_name(doc)}\n{text}") for doc, text, _, _ in top], show_progress_bar=False)
             ce_best: dict[int, float] = {}
             for (doc, _, _, _), s in zip(top, np.asarray(ce, dtype=float)):
                 ce_best[doc] = max(ce_best.get(doc, -np.inf), s)
+            best_copy: dict[str, float] = {}  # copies (same text) share their best score, whatever their names
+            for d, s in ce_best.items():
+                best_copy[self.texts[d]] = max(best_copy.get(self.texts[d], -np.inf), s)
+            ce_best = {d: best_copy[self.texts[d]] for d in ce_best}
             top_score = max(ce_best.values())
             rest = [s for s in ce_best.values() if s < top_score]
             if sure is not None and rest and top_score - max(rest) >= SURE_MARGIN:
@@ -799,6 +805,10 @@ class ChromaIndex:
                 fused[d] += 1.0 / (RRF_K + r)
             order = sorted(fused, key=lambda d: -fused[d])
         return [(d, best[d][0], best[d][1]) if d in best else (d, "", -1) for d in order]
+
+    def _shown_name(self, doc_id: int) -> str:
+        """The file's name as the reranker reads it: '3M_2018_10K.pdf' -> '3M 2018 10K'. Never embedded."""
+        return _NAME_BREAKS.sub(" ", Path(self.manifest["paths"][doc_id]).stem).strip()
 
     def _median_chunk_count(self) -> float:
         """Median real chunk count per file, over files with a whole-file vector (cached until that count changes)."""

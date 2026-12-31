@@ -139,8 +139,10 @@ Dates and sizes are not stored: `_set_keyword` reads them from disk (`file_meta`
 - file score = best chunk cosine + `W_FILE_VECTOR (1.0)` x cos(query, file vector) − `SIZE_PENALTY (0.02)` x
   log(chunks / (10 x median)) for giant files. Candidates: files of the 400 nearest chunks plus the 100 nearest file
   vectors.
-- the gte reranker (`CrossEncoder`, PyTorch) scores the top `RERANK_DEPTH = 30` chunks; its per-file best is fused
-  with the file ranking by RRF. Tied scores share a rank (`_tied_ranks`), so exact duplicates stay tied.
+- the gte reranker (`CrossEncoder`, PyTorch) scores the top `RERANK_DEPTH = 30` chunks, reading each as the file's
+  name (`_shown_name`), then the chunk text. Names are never embedded or added to the keyword index. Its per-file
+  best is fused with the file ranking by RRF. Copies with the same text share their best score, whatever their names,
+  and tied scores share a rank (`_tied_ranks`), so exact duplicates stay tied.
 
 `GET /similar` ("More like this", `ChromaIndex.similar`): the file's mean chunk vector through the dense ranking,
 fused with BM25 over its 15 most distinctive words (weight 0.5).
