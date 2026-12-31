@@ -55,8 +55,12 @@ def test_real_file_changes_are_reported(quick, tmp_path):
     time.sleep(0.5)  # let the OS watcher start
     (tmp_path / "new.txt").write_text("hello", encoding="utf-8")
     (tmp_path / "ignored.xyz").write_text("not a supported type", encoding="utf-8")
-    assert rec.event.wait(10)
+    # macOS may first report tmp_path itself being created, so wait for the file, not for the first batch.
+    seen = lambda: set().union(*(f for f, _ in rec.batches))
+    deadline = time.monotonic() + 10
+    while not any(p.endswith("new.txt") for p in seen()) and time.monotonic() < deadline:
+        time.sleep(0.1)
     w.watch([])
-    files = set().union(*(f for f, _ in rec.batches))
+    files = seen()
     assert any(p.endswith("new.txt") for p in files)
     assert not any(p.endswith(".xyz") for p in files)

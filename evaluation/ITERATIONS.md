@@ -236,6 +236,13 @@ With the app's reranker (gte, top 30, fused by rank; `beir --rerank Alibaba-NLP/
 | mdbr-leaf-ir | 0.749 | 0.380 |
 | Harrier 270M | 0.753 | 0.383 |
 
+Hit@1 / Hit@5 / Hit@10 (any relevant document in the top k), with the reranker:
+
+| Model + reranker | SciFact | NFCorpus |
+|---|---|---|
+| mdbr-leaf-ir | 0.637 / 0.840 / 0.870 | 0.489 / 0.709 / 0.749 |
+| Harrier 270M | 0.630 / 0.847 / 0.887 | 0.498 / 0.703 / 0.762 |
+
 On public data mdbr-leaf-ir is 1.8 / 0.6 points under Harrier 270M alone and 0.4 / 0.3 under it with the reranker,
 so "about as accurate", not better: its lead on our three sets (picked among 7 models on those same sets) is within
 selection noise. The ~8x indexing speed holds
@@ -264,6 +271,133 @@ Andrew's 14k-file index are in copies), and counted words in a second pass over 
 distinct text once and gives copies the same result. Output is identical (vocab, phrase strings, word counts in the
 same order, filter tables, BM25 scores for 50 queries; mdbr-leaf-ir Hit@1 0.652 / 0.623 / 0.870 unchanged).
 Time on the 14k index: 12.3 -> 9.8 s (3 runs each). Runs on every Replace all, Add folder and backend start.
+
+> **Note (Dec 31, 2026): A + B is not in this code.** The next two sections were measured in a checkout with an
+> uncommitted ranking tweak ("A + B": folder names only for short queries, and a year bonus) and a reranker header hook.
+> Where they say "in the app", that means that checkout. This branch ranks as "Before (as shipped)", and
+> `search_lab.py` here no longer has the A, B, no-folder-credit and header variants. Don't retry them.
+
+# Four search ideas, checked across test sets (Nov 13, 2026)
+
+Goal: higher Hit@1 on many kinds of data, not only on our own test sets. Model: mdbr-leaf-ir + reranker, the app's
+real search (`python -m evaluation.search_lab`).
+
+## Rules (written before any result)
+- Question sets: team corpus (660), OrgSmith (419), sample (115), and FinanceBench (150 analyst questions over 368
+  public 10-K/10-Q filings, new to this work). Guard sets: lookups generated from each corpus (2-4 consecutive
+  filename words, the same with two letters swapped, 6 consecutive words of the text), so that finding a file by
+  its name or a phrase keeps working.
+- Each idea has a few variants fixed in advance. A variant is chosen on three question sets and scored on the
+  fourth, rotating (leave-one-set-out), so no set is scored with a choice made on it.
+- **Keep** only if the held-out average Hit@1 goes up with its 90% bootstrap interval above 0, no set loses more
+  than 1 point held-out, and lookups lose at most 1 point. Kept changes become the base for the next idea.
+- Order and variants:
+  1. Filename/folder bonus: as shipped; no folder credit; only for queries of 3 words or fewer; a third of the
+     weight for longer queries; only when the name covers half the query or more; none.
+  4. Numbers: files whose filename or first 10 words hold every number in the query ("Spring 2023 Exam 2",
+     "FY2018") get a bonus of 0.008 / 0.016 / 0.03 (one top RRF rank is 0.016).
+  2. Reranker sees each chunk after its document's first 20 words (lab #16).
+  3. Chunks per file: 20 first (now), 50 first, 50 spread. Costs indexing time, so reported with the cost.
+
+## Results: the four ideas (leave-one-set-out, rules above)
+Hit@1 / Hit@5; lookups = filename / typo / phrase kinds pooled over all corpora.
+
+| Idea, variant | Team | OrgSmith | Sample | FinanceBench | Lookups |
+|---|---|---|---|---|---|
+| Before (as shipped) | 0.652 / 0.847 | 0.623 / 0.919 | 0.870 / 0.983 | 0.327 / 0.667 | 0.965 |
+| 1. no folder credit | 0.653 | 0.656 | 0.870 | 0.327 | 0.965 |
+| 1. name bonus only for queries of 3 words or fewer | 0.629 | 0.773 | 0.887 | 0.293 | 0.899 |
+| 1. a third of the weight for longer queries | 0.648 | 0.630 | 0.904 | 0.307 | 0.963 |
+| 1. only when the name covers half the query | 0.629 | 0.706 | 0.896 | 0.293 | 0.965 |
+| 1. no name bonus | 0.629 | 0.773 | 0.896 | 0.293 | 0.681 |
+| 4. numbers match, bonus 0.008 | 0.648 | 0.623 | 0.861 | 0.507 / 0.767 | 0.968 |
+| 2. reranker sees the first 20 words | 0.647 / 0.855 | 0.618 / 0.924 | 0.887 | 0.347 / 0.687 | 0.965 |
+| 3. 50 chunks, first | 0.645 | 0.623 | 0.870 | 0.273 / 0.700 | 0.965 |
+| 3. 50 chunks, spread | 0.644 | 0.623 | 0.870 | 0.287 / 0.740 | 0.963 |
+
+**None passed the rule.**
+- 1: the variants trade sets against each other. Without a name bonus OrgSmith gains 15 points but the team corpus
+  loses 2.3, FinanceBench 3.4 and filename lookups 28 (the bonus is what finds a file by its name). Held-out average
+  −0.8 [−2.0, +0.4].
+- 4: FinanceBench +18 points (its questions name a fiscal year, its filenames hold it: `3M_2018_10K`), but chosen
+  on the other three sets the bonus is 0, so held-out −0.3 [−0.7, 0]. The 4 questions it lost elsewhere all
+  hinge on a one-digit number ("k + 2", "level 5"). The team's number questions are already at 0.903 in the app
+  (the 0.19 above was meaning only, without BM25 and the filename bonus).
+- 2: held-out +0.7 [−0.6, +2.0]: not proven. In the app's fusion it is much weaker than in the lab (#16).
+- 3: no gain at Hit@1 anywhere, and 43% more chunks to embed (29,400 → 41,900 distinct on Andrew's 8,333-file
+  Downloads index). FinanceBench Hit@5 rises (0.667 → 0.740): long filings benefit from more coverage, but not at #1.
+
+## After the fact: two narrower variants (now in the app)
+Designed **after** seeing the results above, so these numbers are optimistic until fresh data confirms them.
+- **A. Folder names count only for queries of 3 words or fewer.** Removing folder credit everywhere was tested
+  first and costs folder lookups ("practice exams spring 2023": 0.995 → 0.920 Hit@1, a new guard set of 200),
+  so short lookup-style queries keep it. Long questions often name a client or course that is also a folder name,
+  which boosted every file in that folder alike.
+- **B. Years, not all numbers.** Files whose filename or first 10 words hold every year (1900-2099) in the query get
+  +0.008 (half a top rank). One-digit numbers, which caused all the losses in 4, no longer count.
+
+`python -m evaluation.search_lab --only after` (90% intervals of the change vs before, per set):
+
+| Variant | Team | OrgSmith | Sample | FinanceBench | name / typo / phrase / folder lookups |
+|---|---|---|---|---|---|
+| Before | 0.652 | 0.623 | 0.870 | 0.327 | 0.996 / 0.906 / 0.987 / 0.995 |
+| A | 0.653 [−0.3, +0.6] | 0.656 [+2.0, +4.7] | 0.870 | 0.327 | same |
+| B | 0.652 | 0.623 | 0.870 | 0.527 [+14.4, +26.7] | same |
+| **A + B (in the app)** | **0.653** | **0.656** | **0.870** | **0.527** | **same** |
+
+No set and no lookup kind got worse. A's gain comes from 3 of 8 OrgSmith companies (quillon-harbor +7 questions,
+saltmarsh +4, verdant-health +3), B's from FinanceBench only. Confirm both on fresh queries before trusting the
+size of the gain.
+
+Through the app's own code (`ChromaIndex.signals` + `fuse`, as `api_eval` runs it), Hit@1 / Hit@5 / Hit@10: team
+0.653 / 0.847 / 0.897, OrgSmith 0.656 / 0.924 / 0.990, sample 0.870 / 0.983 / 0.991, FinanceBench 0.533 / 0.780 /
+0.853 (before: 0.327 / 0.667). Search p50 ~400 ms, unchanged. The reranker experiment hook
+(`RERANK_HEADER_WORDS`, default 0) stays in `database.py` for the next try of idea 2.
+
+# Rerankers compared, on our sets and public sets (Nov 13, 2026)
+
+Goal: a reranker that is better on data we have never seen, not only on our own test sets.
+`python -m evaluation.reranker_check`
+
+## Rules (written before any result)
+- Candidates, all Apache-2.0, used exactly as the app uses its reranker (top 30 nearest chunks, fused by rank with
+  the meaning ranking, default prompt, nothing tuned): gte-reranker-modernbert-base (now, 149M),
+  ibm-granite/granite-embedding-reranker-english-r2 (149M), mixedbread-ai/mxbai-rerank-base-v2 (0.5B),
+  Qwen/Qwen3-Reranker-0.6B (0.6B). Not tested: jina-reranker-v3 (non-commercial license), bge-reranker-v2-m3
+  (no gain on Nov 2, lab #14).
+- Seven question sets, Hit@1 each, equal weight: team, OrgSmith, sample, FinanceBench through the app's real
+  search (`search_lab`, ranking as committed), plus three public BEIR sets never tuned on: SciFact, NFCorpus, FiQA
+  (mdbr-leaf-ir best chunk per document, its top 30 documents reranked and fused by rank as in the app; nDCG@10
+  also reported). Guard: the filename / typo / phrase / folder lookups.
+- Added after a dry run with the current reranker only, before any candidate was scored: the reranker reads at
+  most 512 tokens of each BEIR document, for every model (the app gives it ~200-token chunks; whole long abstracts
+  made SciFact alone take 11 min).
+- The model is chosen on six sets and scored on the seventh, rotating (leave-one-set-out).
+- **Keep** only if the held-out average Hit@1 goes up with its 90% bootstrap interval above 0, no set loses more
+  than 1 point held-out, lookups lose at most 1 point, and a search takes 1 s or less (p50, this Mac, MPS).
+
+## Results (run stopped by hand after FiQA with gte only; the decision could no longer change)
+
+Hit@1 (BEIR nDCG@10 in brackets). Search = p50 of a whole search on the team set, this Mac.
+
+| reranker | team | OrgSmith | sample | FinanceBench | SciFact | NFCorpus | FiQA | search |
+|---|---|---|---|---|---|---|---|---|
+| (SciFact, first stage only) | | | | | 0.570 [0.698] | | | |
+| gte-reranker-modernbert-base (now) | **0.652** | 0.623 | 0.870 | 0.327 | **0.637 [0.750]** | **0.492** [0.381] | 0.434 [0.436] | 0.42 s |
+| granite-embedding-reranker-english-r2 | 0.639 | 0.625 | **0.887** | 0.280 | 0.617 [0.739] | 0.477 [0.374] | not run | 0.39 s |
+| mxbai-rerank-base-v2 | 0.636 | **0.628** | 0.878 | 0.313 | 0.627 [0.743] | 0.489 [**0.385**] | not run | 0.78 s |
+| Qwen3-Reranker-0.6B | 0.647 | 0.616 | 0.878 | **0.333** | 0.623 [0.744] | 0.477 [0.380] | not run | 1.45 s |
+
+- **Decision: keep gte (no change).** Applied by hand, because the script stops before its rule step:
+  - Qwen3 0.6B fails the speed rule (1.45 s per search).
+  - Granite and mxbai each lose more than 1 point on one of our sets (granite FinanceBench -4.7, mxbai team -1.6),
+    and the other one also loses more than 1 point there (mxbai FinanceBench -1.4, granite team -1.3). So whenever
+    either is picked on the other six sets, the held-out set drops by more than 1 point, and no FiQA result could
+    change that. The bootstrap interval and lookups were not computed.
+- gte is best on 3 of 6 sets that all four finished (team, SciFact, NFCorpus Hit@1), including both public ones.
+  No candidate beats it by more than 2 points anywhere (granite sample +1.7). mxbai's NFCorpus nDCG +0.4 is noise.
+- Speed: the two bigger rerankers cost 2-3.5x per search for no accuracy gain. Swapping the reranker does not fix
+  the misses.
 
 ## Baseline re-measured; locations kept (Dec 20, 2026, MM-05)
 Keep rule (written before the run): MM-04 stores piece locations and adds `match` to results but must not move

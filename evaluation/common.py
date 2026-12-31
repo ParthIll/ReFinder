@@ -13,6 +13,20 @@ CACHE_DIR = REPO_ROOT / ".cache" / "eval"
 RESULTS_DIR = REPO_ROOT / "evaluation" / "results"
 
 
+def code_fingerprint(*globs: str, root: Path = REPO_ROOT) -> str:
+    h = hashlib.sha256()
+    for f in sorted({f for g in globs for f in root.glob(g)}):
+        h.update(f.relative_to(root).as_posix().encode() + b"\0" + f.read_bytes() + b"\0")
+    return h.hexdigest()[:12]
+
+
+# Saved results carry a fingerprint of the code that made them, so changed code is never scored on old results. Taken
+# at import, so an edit during a run can't label old results as new. Library versions aren't included.
+READING_CODE = code_fingerprint("refinder/*.py", "refinder-extractors/**/*.py")
+MODEL_CODE = code_fingerprint("refinder/*.py", "evaluation/common.py")
+ALL_CODE = code_fingerprint("refinder/*.py", "refinder-extractors/**/*.py", "evaluation/*.py")
+
+
 CHUNKING = ("window", "paragraph")
 
 
@@ -66,7 +80,7 @@ def embed_corpus(
 
     Returns (vectors, owning file per chunk, piece span per chunk, stats).
     """
-    h = hashlib.sha256(f"{embedder.cache_id}|{chunking}|{CHUNK_TOKENS}|{overlap}".encode()
+    h = hashlib.sha256(f"{MODEL_CODE}|{embedder.cache_id}|{chunking}|{CHUNK_TOKENS}|{overlap}".encode()
                        + (f"|cap{max_chunks}".encode() if max_chunks else b""))
     for i, t in enumerate(texts):
         h.update(t.encode())

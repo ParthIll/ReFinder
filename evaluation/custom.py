@@ -55,7 +55,7 @@ import bm25s
 import numpy as np
 import Stemmer
 
-from evaluation.common import CACHE_DIR, CHUNKING, REPO_ROOT, RESULTS_DIR, chunk_corpus, embed_corpus
+from evaluation.common import CACHE_DIR, CHUNKING, READING_CODE, REPO_ROOT, RESULTS_DIR, chunk_corpus, embed_corpus
 from refinder.embedder import CHUNK_OVERLAP, DEFAULT_MODEL, Embedder, pick_device
 from refinder.extract import Piece, UnsupportedFile, describe_location, extract_pieces, pieces_from_text
 from refinder.tree import VectorTree
@@ -68,7 +68,7 @@ LATENCY_RUNS = 200
 
 # The desktop app passes a per-user data folder; its own code folder may be read-only.
 EXTRACT_CACHE = (Path(os.environ["REFINDER_DATA_DIR"]) / "extract_cache" if os.environ.get("REFINDER_DATA_DIR")
-                 else CACHE_DIR.parent / "extract")
+                 else CACHE_DIR.parent / f"extract-{READING_CODE}")
 
 
 def extract_cached(p: Path, use_cache: bool) -> list[Piece]:
