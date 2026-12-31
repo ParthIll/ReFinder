@@ -12,6 +12,7 @@ from it, for showing where a match came from.
 import email
 import email.policy
 import importlib.util
+import itertools
 import logging
 import re
 import sys
@@ -38,6 +39,8 @@ _load_package()
 # pypdf logs every recoverable quirk in a PDF ("Ignoring wrong pointing object ..."); keep only real errors.
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 from refinder_extractors.extractors import EXTRACTORS, extract  # noqa: E402
+from refinder_extractors.extractors.excel import TILE_SIZE  # noqa: E402
+from refinder_extractors.normalize import normalize_text  # noqa: E402
 
 
 def _extract_eml(path: Path) -> list[str]:
@@ -56,8 +59,34 @@ def _extract_eml(path: Path) -> list[str]:
     return pieces
 
 
-# Formats the team extractors don't cover yet, handled here.
-LOCAL_EXTRACTORS = {".eml": _extract_eml}
+def _extract_xlsx(path: Path) -> list[str]:
+    """The same pieces as the team's extract_xlsx, reading each sheet once. Theirs calls iter_rows for every 3 rows,
+    and openpyxl starts again from the first row each time (13 s for a 0.9 MB file)."""
+    from openpyxl import load_workbook
+    from openpyxl.utils.cell import get_column_letter
+
+    workbook = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    pieces = []
+    try:
+        for sheet in workbook.worksheets:
+            all_rows = sheet.iter_rows(values_only=True)
+            for top in range(1, sheet.max_row + 1, TILE_SIZE):
+                rows = [[normalize_text(v) for v in row] for row in itertools.islice(all_rows, TILE_SIZE)]
+                bottom = top + len(rows) - 1
+                for left in range(1, sheet.max_column + 1, TILE_SIZE):
+                    right = min(left + TILE_SIZE - 1, sheet.max_column)
+                    cells = [f"{get_column_letter(col)}{top + i}: {row[col - 1]}"
+                             for col in range(left, right + 1) for i, row in enumerate(rows) if row[col - 1]]
+                    if cells:
+                        bounds = f"{get_column_letter(left)}{top}:{get_column_letter(right)}{bottom}"
+                        pieces.append(f"Sheet: {sheet.title}; Range: {bounds}\n" + "\n".join(cells))
+    finally:
+        workbook.close()
+    return pieces
+
+
+# Formats the team extractors don't cover yet or read slowly, handled here.
+LOCAL_EXTRACTORS = {".eml": _extract_eml, ".xlsx": _extract_xlsx}
 
 SUPPORTED_SUFFIXES = frozenset(EXTRACTORS) | frozenset(LOCAL_EXTRACTORS)
 

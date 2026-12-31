@@ -4,13 +4,14 @@ import pickle
 import subprocess
 import sys
 from concurrent import futures
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from evaluation import custom, server
 from evaluation.custom import load_corpus
-from refinder.extract import SUPPORTED_SUFFIXES, UnsupportedFile, extract_pieces, extract_text
+from refinder.extract import SUPPORTED_SUFFIXES, UnsupportedFile, _strip_label, extract_pieces, extract_text
 
 # Suffixes with no test file here: .markdown and .tsv share the .md and .csv extractors.
 NOT_COVERED = {".markdown", ".tsv"}
@@ -58,6 +59,31 @@ def test_xlsx_keeps_sheet_name_and_range(corpus):
     assert pieces[0].location["range"] == "A1:C3"
     assert pieces[0].text.startswith("Sheet: Inventory\n")
     assert "sprocket" in extract_text(corpus / "data/warehouse_stock.xlsx")
+
+
+def test_xlsx_gives_the_team_readers_pieces_in_one_pass_per_sheet(tmp_path, monkeypatch):
+    from openpyxl import Workbook
+    from openpyxl.worksheet._read_only import ReadOnlyWorksheet
+    from refinder_extractors.extractors import EXTRACTORS
+
+    book = Workbook()
+    book.active.title = "Many rows"
+    for r in range(1, 101):  # 100 rows x 7 columns: the last tiles are cut off both ways
+        book.active.append([f"item {r}", r, r / 4, None, datetime(2026, 1, 1 + r % 28), r % 2 == 0, "  two   spaces "])
+    gaps = book.create_sheet("Gaps")
+    gaps["B2"], gaps["E11"], gaps["A30"] = "first", "middle", "last"
+    book.create_sheet("Empty")
+    file = tmp_path / "rows.xlsx"
+    book.save(file)
+
+    expected = [_strip_label(raw, ".xlsx") for raw in EXTRACTORS[".xlsx"](file)]
+    passes = []
+    rows_from = ReadOnlyWorksheet._cells_by_row
+    monkeypatch.setattr(ReadOnlyWorksheet, "_cells_by_row",
+                        lambda self, *args, **kw: passes.append(self.title) or rows_from(self, *args, **kw))
+    pieces = extract_pieces(file)
+    assert [(p.text, {k: v for k, v in p.location.items() if k != "piece"}) for p in pieces] == expected
+    assert passes == ["Many rows", "Gaps", "Empty"]
 
 
 def test_eml_has_headers_then_body(corpus):
