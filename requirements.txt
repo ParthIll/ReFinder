@@ -9,6 +9,7 @@ datasets
 bm25s
 PyStemmer
 pypdf
+pypdfium2>=5.16
 cryptography
 python-docx
 openpyxl

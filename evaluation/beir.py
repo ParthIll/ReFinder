@@ -76,14 +76,16 @@ def bm25_rankings(texts: list[str], queries: list[str]) -> tuple[np.ndarray, dic
     return ranked, {"index_s": t_index, "query_ms": 1000 * t_query / len(queries)}
 
 
-def rerank(ranked: np.ndarray, texts: list[str], queries: list[str], model: str, depth: int = 30) -> np.ndarray:
+def rerank(ranked: np.ndarray, texts: list[str], queries: list[str], model: str, depth: int = 30,
+           max_length: int | None = None) -> np.ndarray:
     """The app's reranking: a cross-encoder scores each query's top `depth` documents, and its order is fused with the
-    first-stage order by reciprocal rank (k=60, equal weights). Documents below `depth` keep their place."""
+    first-stage order by reciprocal rank (k=60, equal weights). Documents below `depth` keep their place.
+    `max_length`: tokens of (query, document) the cross-encoder reads (None: the model's own limit)."""
     from sentence_transformers import CrossEncoder
 
     from refinder.embedder import pick_device
 
-    ce = CrossEncoder(model, device=pick_device())
+    ce = CrossEncoder(model, device=pick_device(), max_length=max_length)
     out = ranked.copy()
     for i, (q, docs) in enumerate(zip(queries, ranked)):
         top = docs[:depth]
@@ -95,8 +97,9 @@ def rerank(ranked: np.ndarray, texts: list[str], queries: list[str], model: str,
 
 
 def evaluate(ranked: np.ndarray, qrels: list[dict[int, int]]) -> dict[str, float]:
-    """nDCG@10 (linear gain, as in trec_eval/BEIR), Recall@10/100, MRR@10, averaged over queries."""
-    ndcg, r10, r100, mrr = [], [], [], []
+    """nDCG@10 (linear gain, as in trec_eval/BEIR), Recall@10/100, MRR@10, Hit@1/5/10 (any relevant document in the
+    top k, as ReFinder's own test sets are scored), averaged over queries."""
+    ndcg, r10, r100, mrr, first_hit = [], [], [], [], []
     discounts = 1.0 / np.log2(np.arange(2, 12))
     for docs, rel in zip(ranked, qrels):
         gains = np.array([rel.get(int(d), 0) for d in docs[:10]], dtype=float)
@@ -107,8 +110,11 @@ def evaluate(ranked: np.ndarray, qrels: list[dict[int, int]]) -> dict[str, float
         r100.append(sum(hits) / len(rel))
         first = next((i for i, h in enumerate(hits[:10]) if h), None)
         mrr.append(0.0 if first is None else 1.0 / (first + 1))
+        first_hit.append(next((i + 1 for i, h in enumerate(hits) if h), np.inf))
+    hit = np.array(first_hit)
     return {"nDCG@10": float(np.mean(ndcg)), "R@10": float(np.mean(r10)),
-            "R@100": float(np.mean(r100)), "MRR@10": float(np.mean(mrr))}
+            "R@100": float(np.mean(r100)), "MRR@10": float(np.mean(mrr)),
+            **{f"Hit@{k}": float(np.mean(hit <= k)) for k in (1, 5, 10)}}
 
 
 def main() -> None:
@@ -136,7 +142,7 @@ def main() -> None:
             ranked, stats[ds]["bm25"] = bm25_rankings(texts, queries)
             results[ds]["bm25"] = evaluate(ranked, qrels)
 
-    cols = ["nDCG@10", "R@10", "R@100", "MRR@10"]
+    cols = ["nDCG@10", "R@10", "R@100", "MRR@10", "Hit@1", "Hit@5", "Hit@10"]
     width = max(len(n) for r in results.values() for n in r) + 2
     for ds, by_model in results.items():
         print(f"\n{ds}")

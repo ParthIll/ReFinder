@@ -9,15 +9,21 @@ model, so we parse them off into a `location` dict that stays attached to the pi
 from it, for showing where a match came from.
 """
 
+import ctypes
 import email
 import email.policy
 import importlib.util
+import itertools
 import logging
 import re
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+import pypdfium2
+import pypdfium2.raw as pdfium_c
 
 _PKG_NAME = "refinder_extractors"
 _PKG_DIR = Path(__file__).resolve().parent.parent / "refinder-extractors"
@@ -38,6 +44,9 @@ _load_package()
 # pypdf logs every recoverable quirk in a PDF ("Ignoring wrong pointing object ..."); keep only real errors.
 logging.getLogger("pypdf").setLevel(logging.ERROR)
 from refinder_extractors.extractors import EXTRACTORS, extract  # noqa: E402
+from refinder_extractors.extractors.excel import TILE_SIZE  # noqa: E402
+from refinder_extractors.extractors.pdf import _page_paragraphs  # noqa: E402
+from refinder_extractors.normalize import normalize_text  # noqa: E402
 
 
 def _extract_eml(path: Path) -> list[str]:
@@ -56,8 +65,87 @@ def _extract_eml(path: Path) -> list[str]:
     return pieces
 
 
-# Formats the team extractors don't cover yet, handled here.
-LOCAL_EXTRACTORS = {".eml": _extract_eml}
+def _extract_xlsx(path: Path) -> list[str]:
+    """The same pieces as the team's extract_xlsx, reading each sheet once. Theirs calls iter_rows for every 3 rows,
+    and openpyxl starts again from the first row each time (13 s for a 0.9 MB file)."""
+    from openpyxl import load_workbook
+    from openpyxl.utils.cell import get_column_letter
+
+    workbook = load_workbook(path, read_only=True, data_only=True, keep_links=False)
+    pieces = []
+    try:
+        for sheet in workbook.worksheets:
+            all_rows = sheet.iter_rows(values_only=True)
+            for top in range(1, sheet.max_row + 1, TILE_SIZE):
+                rows = [[normalize_text(v) for v in row] for row in itertools.islice(all_rows, TILE_SIZE)]
+                bottom = top + len(rows) - 1
+                for left in range(1, sheet.max_column + 1, TILE_SIZE):
+                    right = min(left + TILE_SIZE - 1, sheet.max_column)
+                    cells = [f"{get_column_letter(col)}{top + i}: {row[col - 1]}"
+                             for col in range(left, right + 1) for i, row in enumerate(rows) if row[col - 1]]
+                    if cells:
+                        bounds = f"{get_column_letter(left)}{top}:{get_column_letter(right)}{bottom}"
+                        pieces.append(f"Sheet: {sheet.title}; Range: {bounds}\n" + "\n".join(cells))
+    finally:
+        workbook.close()
+    return pieces
+
+
+_pdfium_lock = threading.Lock()  # PDFium isn't thread-safe
+PDF_PAGES_PER_OPEN = 50  # PDFium frees a document's memory only when it is closed, so long PDFs are opened again
+
+
+def _pdfium_page_text(page: pypdfium2.PdfPage) -> str:
+    """The page's text lines. PDFium leaves out lines that hold only spaces, which is how Word and many other
+    programs write the empty line between two paragraphs, so put an empty line back where one was drawn."""
+    textpage = page.get_textpage()
+    text = textpage.get_text_range()
+    left, bottom, right, top = (ctypes.c_float() for _ in range(4))
+    matrix, x, y = pdfium_c.FS_MATRIX(), ctypes.c_double(), ctypes.c_double()
+    empty, visible = set(), set()  # heights on the page (whole points) of text that shows nothing / something
+    for i in range(pdfium_c.FPDFPage_CountObjects(page)):
+        obj = pdfium_c.FPDFPage_GetObject(page, i)
+        if (pdfium_c.FPDFPageObj_GetType(obj) == pdfium_c.FPDF_PAGEOBJ_TEXT
+                and pdfium_c.FPDFPageObj_GetBounds(obj, left, bottom, right, top)
+                and pdfium_c.FPDFPageObj_GetMatrix(obj, matrix)):
+            # Text made only of spaces has zero height.
+            (empty if top.value == bottom.value else visible).add(round(matrix.f))
+    blank = empty - visible
+    if not blank:
+        return text
+    lines, above = [], None
+    for line in re.finditer(r"[^\r\n]+", text):
+        first = line.start() + len(line[0]) - len(line[0].lstrip())
+        char = pdfium_c.FPDFText_GetCharIndexFromTextIndex(textpage, first)
+        if pdfium_c.FPDFText_GetCharOrigin(textpage, char, x, y):
+            # Strictly between the two lines, with 1 point of slack for the rounding.
+            if above is not None and any(y.value + 1 < b < above - 1 for b in blank):
+                lines.append("")
+            above = y.value
+        lines.append(line[0])
+    return "\n".join(lines)
+
+
+def _extract_pdf(path: Path) -> list[str]:
+    """Same labelled paragraphs as the team's PDF reader, from PDFium (C++) instead of pypdf (pure Python, many times
+    slower). Pages without text (scans) give nothing. A file PDFium can't read goes to the team's reader."""
+    pages, count = [], 1  # 1 only forces the first open; the real count is read there
+    try:
+        with _pdfium_lock:
+            while len(pages) < count:
+                with pypdfium2.PdfDocument(path) as pdf:
+                    count = len(pdf)
+                    stop = min(count, len(pages) + PDF_PAGES_PER_OPEN)
+                    pages += [_pdfium_page_text(pdf[i]) for i in range(len(pages), stop)]
+    except (pypdfium2.PdfiumError, ValueError, OverflowError):  # the last two: a text position that isn't a number
+        return extract(path)
+    # PDFium marks a hyphen at a line end with U+FFFE and drops the line break; keep both.
+    return [f"Page {n} Paragraph {k}\n{paragraph}" for n, text in enumerate(pages, 1)
+            for k, paragraph in enumerate(_page_paragraphs(text.replace("\ufffe", "-\n")), 1)]
+
+
+# Formats the team extractors don't cover yet, or read too slowly, handled here.
+LOCAL_EXTRACTORS = {".eml": _extract_eml, ".pdf": _extract_pdf, ".xlsx": _extract_xlsx}
 
 SUPPORTED_SUFFIXES = frozenset(EXTRACTORS) | frozenset(LOCAL_EXTRACTORS)
 

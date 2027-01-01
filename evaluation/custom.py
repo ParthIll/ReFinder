@@ -39,11 +39,9 @@ measured one query at a time like a user typing into the search box.
 
 import argparse
 import csv
-import hashlib
 import itertools
 import json
 import os
-import pickle
 import random
 import sys
 import time
@@ -55,9 +53,10 @@ import bm25s
 import numpy as np
 import Stemmer
 
-from evaluation.common import CACHE_DIR, CHUNKING, REPO_ROOT, RESULTS_DIR, chunk_corpus, embed_corpus
+from evaluation.common import CACHE_DIR, CHUNKING, READING_CODE, REPO_ROOT, RESULTS_DIR, chunk_corpus, embed_corpus
 from refinder.embedder import CHUNK_OVERLAP, DEFAULT_MODEL, Embedder, pick_device
-from refinder.extract import Piece, UnsupportedFile, describe_location, extract_pieces, pieces_from_text
+from refinder.extract import Piece, describe_location, pieces_from_text
+from refinder.reader import extract_one
 from refinder.tree import VectorTree
 
 KS = (1, 5, 10)
@@ -68,40 +67,7 @@ LATENCY_RUNS = 200
 
 # The desktop app passes a per-user data folder; its own code folder may be read-only.
 EXTRACT_CACHE = (Path(os.environ["REFINDER_DATA_DIR"]) / "extract_cache" if os.environ.get("REFINDER_DATA_DIR")
-                 else CACHE_DIR.parent / "extract")
-
-
-def extract_cached(p: Path, use_cache: bool) -> list[Piece]:
-    """extract_pieces with a per-file disk cache keyed by path, size and mtime (some PDFs take minutes to parse).
-    use_cache=False neither reads nor writes it (the packaged app's code folder is read-only)."""
-    st = p.stat()
-    key = hashlib.sha256(f"{p.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:24]
-    cache = EXTRACT_CACHE / f"{key}.pkl"
-    if use_cache and cache.exists():
-        try:
-            return pickle.loads(cache.read_bytes())
-        except Exception:  # damaged entry: read the file again
-            pass
-    file_pieces = extract_pieces(p)
-    if use_cache:
-        try:  # the cache only saves time, so a full or read-only disk must not make the file fail
-            EXTRACT_CACHE.mkdir(parents=True, exist_ok=True)
-            tmp = cache.with_suffix(f".{os.getpid()}.tmp")  # write then rename: quitting midway leaves no half entry
-            tmp.write_bytes(pickle.dumps(file_pieces))
-            os.replace(tmp, cache)
-        except OSError:
-            pass
-    return file_pieces
-
-
-def _extract_one(p: Path, use_cache: bool) -> tuple[str, object]:
-    """extract_cached as (status, result), so it can run in a worker process."""
-    try:
-        return "ok", extract_cached(p, use_cache)
-    except UnsupportedFile:
-        return "unsupported", None
-    except Exception as e:  # corrupt PDF, password-protected docx, ...
-        return "failed", f"{type(e).__name__}: {e}"
+                 else CACHE_DIR.parent / f"extract-{READING_CODE}")
 
 
 # Folders never worth searching when indexing a whole home folder: apps, OS/app data, caches, code dependencies.
@@ -170,40 +136,70 @@ def list_files(root: Path, whole_computer: bool = False) -> list[Path]:
     return sorted(found)
 
 
+def _read_in_processes(files: list[Path], workers: int, cache_dir: Path | None,
+                       on_read: Callable[[Path], None]) -> list[tuple[str, object]]:
+    """extract_one for each file, in reader processes. A file that kills its reader (PDFium is native code) breaks the
+    whole pool, so the files not read by then are read again one at a time; one that kills its reader again fails."""
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    from concurrent.futures.process import BrokenProcessPool
+
+    # Biggest files first so one huge PDF doesn't start last and leave the other workers idle.
+    left = sorted(range(len(files)), key=lambda i: -_size(files[i]))
+    done, futures = {}, {}
+    with ProcessPoolExecutor(workers) as pool:
+        try:
+            for i in left:
+                futures[pool.submit(extract_one, files[i], cache_dir)] = i
+        except BrokenProcessPool:  # a reader died before all files were handed out; those files are read again below
+            pass
+        for future in as_completed(futures):
+            try:
+                done[futures[future]] = future.result()
+            except BrokenProcessPool:
+                continue
+            on_read(files[futures[future]])
+    left = [i for i in left if i not in done]
+    while left:
+        broken = False
+        with ProcessPoolExecutor(1) as pool:
+            while left and not broken:
+                i = left.pop(0)
+                try:
+                    done[i] = pool.submit(extract_one, files[i], cache_dir).result()
+                except BrokenProcessPool as e:
+                    done[i], broken = ("failed", f"{type(e).__name__}: {e}"), True
+                on_read(files[i])
+    return [done[i] for i in range(len(files))]
+
+
 def load_corpus(
-    root: Path, exclude: set[Path] = frozenset(), use_cache: bool = True, workers: int = 1,
+    root: Path, exclude: set[Path] = frozenset(), use_cache: bool = True, workers: int = 0,
     files: list[Path] | None = None, on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[list[str], list[str], list[list[Piece]], dict]:
     """Returns (relative paths, texts, pieces, extraction stats) for every supported file under root.
 
-    workers > 1 extracts files in parallel processes (parsing is CPU-bound and one file at a time otherwise).
+    workers extracts files in that many processes (parsing is CPU-bound); 0 reads them one at a time in this process.
     on_progress(files read, bytes read) is called after each file.
     """
     paths, texts, pieces, skipped, empty, failed = [], [], [], Counter(), [], {}
     t0 = time.perf_counter()
     files = [p for p in (list_files(root) if files is None else files) if p.resolve() not in exclude]
-    if workers > 1:
-        from concurrent.futures import ProcessPoolExecutor, as_completed
+    cache_dir = EXTRACT_CACHE if use_cache else None
+    n = n_bytes = 0
 
-        with ProcessPoolExecutor(workers) as pool:
-            # Biggest files first so one huge PDF doesn't start last and leave the other workers idle.
-            order = sorted(range(len(files)), key=lambda i: -_size(files[i]))
-            futures = {pool.submit(_extract_one, files[i], use_cache): i for i in order}
-            done, n_bytes = {}, 0
-            for n, future in enumerate(as_completed(futures), 1):
-                i = futures[future]
-                done[i] = future.result()
-                n_bytes += _size(files[i])
-                if on_progress:
-                    on_progress(n, n_bytes)
-        results = [done[i] for i in range(len(files))]
+    def on_read(p: Path) -> None:
+        nonlocal n, n_bytes
+        n, n_bytes = n + 1, n_bytes + _size(p)
+        if on_progress:
+            on_progress(n, n_bytes)
+
+    if workers:
+        results = _read_in_processes(files, workers, cache_dir, on_read)
     else:
-        results, n_bytes = [], 0
-        for n, p in enumerate(files, 1):
-            results.append(_extract_one(p, use_cache))
-            n_bytes += _size(p)
-            if on_progress:
-                on_progress(n, n_bytes)
+        results = []
+        for p in files:
+            results.append(extract_one(p, cache_dir))
+            on_read(p)
     for p, (status, result) in zip(files, results):
         rel = p.relative_to(root).as_posix()
         if status == "unsupported":
@@ -757,7 +753,8 @@ def main() -> None:
                     help="embed at most this many chunks per file (BM25 still sees all text); 0 = no cap")
     ap.add_argument("--fp16", action="store_true", help="run the embedding model in half precision (GPU/MPS only)")
     ap.add_argument("--overlap", type=int, default=CHUNK_OVERLAP, help="tokens carried over between chunks")
-    ap.add_argument("--workers", type=int, default=1, help="extract files in this many parallel processes")
+    ap.add_argument("--workers", type=int, default=0,
+                    help="extract files in this many parallel processes (0: in this one)")
     ap.add_argument("--fresh-embed", action="store_true",
                     help="re-embed even if cached (times indexing) but reuse cached text extraction")
     ap.add_argument("--fresh", action="store_true",

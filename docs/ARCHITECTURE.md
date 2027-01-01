@@ -43,10 +43,14 @@ run several Uvicorn workers against the same Chroma folder.
 2. **List files.** `custom.list_files`. A normal folder takes every file under it. `whole_computer` walks the home
    folder and skips hidden, system, app and dependency folders (`SYSTEM_DIRS`, `PACKAGE_SUFFIXES`), symlinks and
    files over `MAX_FILE_MB = 100`. `mode=add` drops files already indexed.
-3. **Extract.** `custom.load_corpus` calls `extract.extract_pieces` per file, in up to 8 processes when there are
-   at least `PARALLEL_MIN_FILES = 200` files. Each file becomes a list of `Piece(text, location)`; the extractor's
-   labels ("Page 3 Paragraph 2", "Slide 4", "Row 12") are parsed into `location` by `extract.LABELS`. Results are
-   cached in `.cache/extract/` by path, size and mtime, except in the packaged app or with
+3. **Extract.** `custom.load_corpus` calls `extract.extract_pieces` per file (through `refinder/reader.py`), in one
+   process per CPU core, up to `MAX_READERS = 15`, when there are at least `PARALLEL_MIN_FILES = 200` files. Fewer
+   files are read in the server process, or in one reader process if there are PDFs: `extract._extract_pdf` reads
+   those with PDFium (native code; the team's pypdf reader is the fallback), and a crash there must not end the
+   server. A file that crashes its reader is reported as failed and the others are still read. `.xlsx` files are read
+   by `extract._extract_xlsx`, one pass per sheet. Each file becomes a list of `Piece(text, location)`; the
+   extractor's labels ("Page 3 Paragraph 2", "Slide 4", "Row 12") are parsed into `location` by `extract.LABELS`.
+   Results are cached in `.cache/extract/` by path, size and mtime, except in the packaged app or with
    `REFINDER_EXTRACT_CACHE=0`.
 4. **Locations are dropped.** The server keeps only `p.text` (`server._extract`, line 209; `server.index_folder`,
    line 374). The manifest stores plain strings. Being changed under MM-04.
@@ -124,8 +128,9 @@ Dates and sizes are not stored: `_set_keyword` reads them from disk (`file_meta`
      - `dense`: `_dense_ranking` (best chunk per file among the 400 nearest chunks), or `_dense_ranking_plus` for
        specs with `file_vector` or `reranker`
    - `ChromaIndex.fuse`: `W_NAME * name ** NAME_POW + W_PHRASE * phrase + w_kw / (60 + BM25 rank) +
-     W_DENSE / (60 + dense rank)`. `W_NAME = 0.05`, `W_PHRASE = 0.03`, `W_DENSE = 1`, `NAME_POW = 2` (1 for queries
-     of 3 words or fewer), `RRF_K = 60`, `w_kw` from the spec.
+     W_DENSE / (60 + dense rank) + W_SURE * sure`. `W_NAME = 0.05`, `W_PHRASE = 0.03`, `W_DENSE = 1`,
+     `W_SURE = 0.01`, `NAME_POW = 2` (1 for queries of 3 words or fewer), `RRF_K = 60`, `w_kw` from the spec. `sure`
+     is 1 for the reranker's first file (and its exact ties) when it leads the next one by `SURE_MARGIN = 0.02`.
    - query hints add `W_META_TYPE = 0.03`, `W_META_DATE = 0.02`, and `W_RECENT = 0.06` decayed over 60 days, only
      to files that already score. Measured when added: team Hit@1 0.516 -> 0.520, sample 0.870 -> 0.878.
    - score is scaled to 0-1 by the best possible fused score.
@@ -138,8 +143,10 @@ Dates and sizes are not stored: `_set_keyword` reads them from disk (`file_meta`
 - file score = best chunk cosine + `W_FILE_VECTOR (1.0)` x cos(query, file vector) − `SIZE_PENALTY (0.02)` x
   log(chunks / (10 x median)) for giant files. Candidates: files of the 400 nearest chunks plus the 100 nearest file
   vectors.
-- the gte reranker (`CrossEncoder`, PyTorch) scores the top `RERANK_DEPTH = 30` chunks; its per-file best is fused
-  with the file ranking by RRF. Tied scores share a rank (`_tied_ranks`), so exact duplicates stay tied.
+- the gte reranker (`CrossEncoder`, PyTorch) scores the top `RERANK_DEPTH = 30` chunks, reading each as the file's
+  name (`_shown_name`), then the chunk text. Names are never embedded or added to the keyword index. Its per-file
+  best is fused with the file ranking by RRF. Copies with the same text share their best score, whatever their names,
+  and tied scores share a rank (`_tied_ranks`), so exact duplicates stay tied.
 
 `GET /similar` ("More like this", `ChromaIndex.similar`): the file's mean chunk vector through the dense ranking,
 fused with BM25 over its 15 most distinctive words (weight 0.5).

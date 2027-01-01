@@ -60,7 +60,7 @@ python -m evaluation.custom ... --chunking window paragraph   # compare chunking
 | `file` | yes | path relative to `Corpus/` (`finance/lease_2025.pdf`); a bare filename works if unique; join several acceptable answers with `\|` |
 | `category` | no | free label for breakdowns (persona, query style, ...) |
 
-Supported files (via the team extractors in `refinder-extractors/`): `.pdf .docx .pptx .xlsx .txt .md .csv .tsv`; anything else is skipped and
+Supported files (via the team extractors in `refinder-extractors/`; PDF and XLSX: `refinder/extract.py`): `.pdf .docx .pptx .xlsx .txt .md .csv .tsv`; anything else is skipped and
 reported. Rows pointing at missing files are reported and skipped. Each run writes `summary.json` and
 `per_query.csv` (rank + top-3 files per query, and where in the top file the match was, e.g.
 `chunk 7/9, page 3: Recommendation: shift parcel volume...`) to `evaluation/results/custom_<timestamp>/`.

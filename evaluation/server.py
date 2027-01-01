@@ -26,8 +26,9 @@ from evaluation.database import SNIPPET_CHARS, Cancelled, ChromaIndex, Filters, 
 from evaluation.watcher import FolderWatcher
 from refinder import models
 
-# Process start-up costs a few seconds, so small folders extract in-process.
+# Smaller folders don't need a pool of reader processes (see _reader_count).
 PARALLEL_MIN_FILES = 200
+MAX_READERS = 15  # most reader processes at once; more were never measured
 # Text already read is reused, so quitting while a big folder is being read doesn't start over next time.
 USE_EXTRACT_CACHE = os.environ.get("REFINDER_EXTRACT_CACHE", "1") != "0"
 log = logging.getLogger("refinder")
@@ -227,6 +228,14 @@ def _start_embedding() -> None:
     threading.Thread(target=_embed_in_background, args=(store.generation,), daemon=True).start()
 
 
+def _reader_count(files: list[Path]) -> int:
+    """One reader process per CPU core, up to MAX_READERS, for a big folder. For a small one, 0 (read in this process),
+    or 1 if it has PDFs: their reader is native code, and a crash in it must not end the app."""
+    if len(files) >= PARALLEL_MIN_FILES:
+        return min(MAX_READERS, os.cpu_count() or 1)
+    return int(any(p.suffix.lower() == ".pdf" for p in files))
+
+
 def _extract(paths_by_root: dict[int, list[Path]]) -> list[tuple[int, str, list[str], list[dict]]]:
     """(root index, absolute path, piece texts, piece locations) for each file that extracts; failures are left
     out."""
@@ -236,7 +245,7 @@ def _extract(paths_by_root: dict[int, list[Path]]) -> list[tuple[int, str, list[
     roots = store.roots()
     for r, files in paths_by_root.items():
         root = Path(roots[r])
-        workers = min(8, os.cpu_count() or 1) if len(files) >= PARALLEL_MIN_FILES else 1
+        workers = _reader_count(files)
         rel, _, pieces, _ = load_corpus(root, workers=workers, files=files, use_cache=USE_EXTRACT_CACHE,
                                         on_progress=_track_reading(files))
         out += [(r, str(root / p), [x.text for x in ps], [x.location for x in ps]) for p, ps in zip(rel, pieces)]
@@ -433,7 +442,7 @@ def index_folder(request: IndexRequest) -> IndexResponse:
                 index_state = prev_state
                 return IndexResponse(status="unchanged", files_queued=0, total_files=len(known), failed=0,
                                      extract_s=0.0)
-        workers = min(8, os.cpu_count() or 1) if len(files) >= PARALLEL_MIN_FILES else 1
+        workers = _reader_count(files)
         new_paths, _, new_pieces, stats = load_corpus(folder, workers=workers, files=files,
                                                       use_cache=USE_EXTRACT_CACHE,
                                                       on_progress=_track_reading(files))

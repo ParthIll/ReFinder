@@ -28,7 +28,7 @@ from pathlib import Path
 import numpy as np
 
 from evaluation import custom
-from evaluation.common import CACHE_DIR, REPO_ROOT as REPO, chunk_corpus, embed_corpus
+from evaluation.common import ALL_CODE, CACHE_DIR, REPO_ROOT as REPO, chunk_corpus, embed_corpus
 from refinder.embedder import Embedder, pick_device
 from refinder.models import sample_chunks
 
@@ -91,7 +91,7 @@ def embedder(model: str) -> Embedder:
 
 
 def _key(*parts) -> str:
-    h = hashlib.sha256()
+    h = hashlib.sha256(ALL_CODE.encode())
     for p in parts:
         h.update(str(p).encode() + b"\x1f")
     return h.hexdigest()[:16]

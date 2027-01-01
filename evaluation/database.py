@@ -10,6 +10,7 @@ Ranking puts literal matches first: a file scores
   + W_PHRASE * 1 if the query (or every "quoted part") appears word for word in the file
   + W_KW     / (RRF_K + BM25 rank)       BM25 over full text, with typo'd query words mapped to close index words
   + W_DENSE  / (RRF_K + embedding rank)  file rank = its best chunk
+  + W_SURE   * 1 if the reranker's first file beats its second by SURE_MARGIN or more
 so a filename that covers the query, or an exact phrase, outranks anything found only by meaning.
 Weights were picked on the team corpus, OrgSmith, FinanceBench and the sample corpus, with natural-language
 questions plus generated filename / filename-with-typo / exact-phrase queries.
@@ -29,6 +30,7 @@ import ctypes.util
 import json
 import os
 import re
+import string
 import sys
 import threading
 import time
@@ -161,7 +163,10 @@ SIZE_RATIO = 10  # files with more than this x the median chunk count count as g
 SIZE_PENALTY = 0.02  # ... and lose this x log(how far over) from their score
 FILE_CANDIDATES = 100  # files fetched by whole-file vector, besides those of the nearest chunks
 RERANK_DEPTH = 30  # nearest chunks the cross-encoder re-scores
+SURE_MARGIN = 0.02  # reranker score (0-1) its first file must lead the next one by to count as a sure choice ...
+W_SURE = 0.01  # ... and what that adds to its final score: about a filename holding 45% of a long query's words
 _WORD = re.compile(r"[a-z0-9]+")
+_NAME_BREAKS = re.compile(rf"[\s{re.escape(string.punctuation)}]+")  # not \W, which splits decomposed accents
 _STOP = set(STOPWORDS_EN)
 
 
@@ -722,12 +727,14 @@ class ChromaIndex:
         return {f for f in candidates if all(p in flat[f] for p in phrases)}
 
     def _dense_ranking(self, query_vec: np.ndarray | None, allowed: np.ndarray | None = None,
-                       query: str = "") -> list[tuple[int, str, int]]:
+                       query: str = "", sure: list[int] | None = None) -> list[tuple[int, str, int]]:
         """(doc_id, chunk text, chunk index) of each file's best chunk, best file first. With `allowed` (a file
-        mask), only those files' chunks are searched, so a narrow filter still gets meaning-based matches."""
+        mask), only those files' chunks are searched, so a narrow filter still gets meaning-based matches.
+        A `sure` list is filled with the reranker's first file (and its exact ties) when it is sure of it."""
+        # `sure` is filled in place because returning a pair would break search_lab.py, which must not change.
         spec = self.spec()
         if spec.file_vector or spec.reranker:
-            return self._dense_ranking_plus(spec, query, query_vec, allowed)
+            return self._dense_ranking_plus(spec, query, query_vec, allowed, sure)
         n = self.count()
         where = _where(allowed)
         if query_vec is None or n == 0 or where == {}:
@@ -743,7 +750,7 @@ class ChromaIndex:
         return best
 
     def _dense_ranking_plus(self, spec: models.ModelSpec, query: str, query_vec: np.ndarray | None,
-                            allowed: np.ndarray | None) -> list[tuple[int, str, int]]:
+                            allowed: np.ndarray | None, sure: list[int] | None) -> list[tuple[int, str, int]]:
         """Meaning ranking for models with file_vector / reranker. Files found only by their whole-file vector come
         back with empty chunk text (search then shows a keyword snippet for them)."""
         n = self.count()
@@ -780,16 +787,28 @@ class ChromaIndex:
                     from refinder.embedder import pick_device
 
                     self._rerankers[spec.reranker] = CrossEncoder(spec.reranker, device=pick_device())
-                ce = self._rerankers[spec.reranker].predict([(query, text) for _, text, _, _ in top],
-                                                            show_progress_bar=False)
+                ce = self._rerankers[spec.reranker].predict(
+                    [(query, f"{self._shown_name(doc)}\n{text}") for doc, text, _, _ in top], show_progress_bar=False)
             ce_best: dict[int, float] = {}
             for (doc, _, _, _), s in zip(top, np.asarray(ce, dtype=float)):
                 ce_best[doc] = max(ce_best.get(doc, -np.inf), s)
+            best_copy: dict[str, float] = {}  # copies (same text) share their best score, whatever their names
+            for d, s in ce_best.items():
+                best_copy[self.texts[d]] = max(best_copy.get(self.texts[d], -np.inf), s)
+            ce_best = {d: best_copy[self.texts[d]] for d in ce_best}
+            top_score = max(ce_best.values())
+            rest = [s for s in ce_best.values() if s < top_score]
+            if sure is not None and rest and top_score - max(rest) >= SURE_MARGIN:
+                sure += [d for d, s in ce_best.items() if s == top_score]
             fused = {d: 1.0 / (RRF_K + r) for d, r in _tied_ranks(order, score).items()}
             for d, r in _tied_ranks(sorted(ce_best, key=lambda d: -ce_best[d]), ce_best).items():
                 fused[d] += 1.0 / (RRF_K + r)
             order = sorted(fused, key=lambda d: -fused[d])
         return [(d, best[d][0], best[d][1]) if d in best else (d, "", -1) for d in order]
+
+    def _shown_name(self, doc_id: int) -> str:
+        """The file's name as the reranker reads it: '3M_2018_10K.pdf' -> '3M 2018 10K'. Never embedded."""
+        return _NAME_BREAKS.sub(" ", Path(self.manifest["paths"][doc_id]).stem).strip()
 
     def _median_chunk_count(self) -> float:
         """Median real chunk count per file, over files with a whole-file vector (cached until that count changes)."""
@@ -803,13 +822,15 @@ class ChromaIndex:
         """Everything ranking needs for one query (split out so evaluation can try other weights)."""
         words = [w for w in _words(query) if w not in _STOP]
         keyword, tokens = self._keyword_ranking(query)
+        sure: list[int] = []
         return {
             "n_words": len(words),
             "keyword": keyword,
             "tokens": tokens,
             "name": self._name_scores(words),
             "phrase": self._phrase_hits(query, keyword[:PHRASE_CANDIDATES]),
-            "dense": self._dense_ranking(query_vec, allowed, query),
+            "dense": self._dense_ranking(query_vec, allowed, query, sure),
+            "sure": sure,
         }
 
     @staticmethod
@@ -823,6 +844,8 @@ class ChromaIndex:
             score[f] += w_kw / (RRF_K + rank)
         for rank, (f, _, _) in enumerate(sig["dense"], 1):
             score[f] += w_dense / (RRF_K + rank)
+        for f in sig["sure"]:
+            score[f] += W_SURE
         return score
 
     def _best_piece(self, doc_id: int, tokens: list[str], phrase: str | None, span: tuple[int, int] | None = None
@@ -1033,7 +1056,7 @@ class ChromaIndex:
                 age_days = np.maximum(0.0, (time.time() - self.keyword["modified"]) / 86400.0)
                 score[close] += W_RECENT * np.exp(-age_days[close] / RECENT_DAYS)
         top = [int(f) for f in np.argsort(-score, kind="stable")[:k] if score[f] > 0]
-        best_possible = W_NAME + (w_kw + W_DENSE) / (RRF_K + 1)
+        best_possible = W_NAME + (w_kw + W_DENSE) / (RRF_K + 1) + W_SURE * bool(sig["sure"])
         if meta is not None and meta.active():
             best_possible += W_META_TYPE * bool(meta.types) + W_META_DATE * (meta.after is not None or meta.before is not None)
         dense_hit = {f: (text, ci) for f, text, ci in sig["dense"] if text}
