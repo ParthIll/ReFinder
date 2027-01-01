@@ -149,15 +149,15 @@ Response: `results` (path, score, snippet, passage, chunk_id, modified, added, s
 
 ## Model registry
 
-`refinder/models.py`: `MODELS` keyed by what the frontend sends. `DEFAULT_MODEL = "bge-small"` (line 52).
+`refinder/models.py`: `MODELS` keyed by what the frontend sends. `DEFAULT_MODEL = "leaf-ir"` (line 52).
 
 | Key | Hugging Face id | Chunks per file | file_vector + gte reranker | `w_kw` | ONNX on CPU |
 |---|---|---|---|---|---|
-| `bge-small` (default) | BAAI/bge-small-en-v1.5 | 20, head | no | 1 | yes |
+| `bge-small` | BAAI/bge-small-en-v1.5 | 20, head | no | 1 | yes |
 | `harrier-270m` | microsoft/harrier-oss-v1-270m | 50, even | yes | 0.25 | yes |
 | `harrier-0.6b` | microsoft/harrier-oss-v1-0.6b | 100, even | yes | 1 | no |
 | `minilm` | sentence-transformers/all-MiniLM-L6-v2 | 20, head | no | 1 | yes |
-| `leaf-ir` ("Fast + accurate") | MongoDB/mdbr-leaf-ir | 20, head | yes | 0.25 | no (Dense layer) |
+| `leaf-ir` ("Fast + accurate", default) | MongoDB/mdbr-leaf-ir | 20, head | yes | 0.25 | no (Dense layer) |
 
 - Reranker: `Alibaba-NLP/gte-reranker-modernbert-base`, loaded once per index in `_dense_ranking_plus`.
 - `fp16` applies on a GPU only; it is off for Harrier (NaN vectors in fp16).
@@ -271,7 +271,7 @@ Where the old `CLAUDE.md` (before Dec 19) and other notes disagreed with the cod
 | SQLite is the source of truth for file state | No SQLite. `manifest.json` plus Chroma. |
 | `/search` k max 20 | `le=100` in `server.search` (line 444). The MCP tool caps at 20 itself. |
 | `refinder/indexer.py` is meant to be called by the backend's worker | Only `evaluation/index_bench.py` imports it. |
-| Default model is MiniLM (`embedder.DEFAULT_MODEL`) | App default is `bge-small` (`models.DEFAULT_MODEL`). |
+| Default model is MiniLM (`embedder.DEFAULT_MODEL`) | App default is `leaf-ir` (`models.DEFAULT_MODEL`). |
 | Harrier pipeline "not yet wired into the API" | Wired in: specs with `file_vector` and `reranker` use `_dense_ranking_plus`. |
 | Status flow `queued -> extracting -> embedding -> ready` per file | One global state: `idle`, `extracting`, `embedding`, `updating`, `error`. |
 | `FileState`, `ChunkRecord` with `file_id`, `content_hash`, `index_version` | Not implemented. Files are keyed by path and positional `doc_id`; no content hash. |

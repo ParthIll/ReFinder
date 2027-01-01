@@ -224,7 +224,7 @@ def build_index(index, root: Path, embedder, model_key: str = "bge-small") -> No
 
 @pytest.fixture
 def index(tmp_path, corpus, fake_embedder):
-    """A ChromaIndex over `corpus` with the default model (bge-small spec), fully embedded with the fake."""
+    """A ChromaIndex over `corpus` with bge-small's spec, fully embedded with the fake."""
     from evaluation.database import ChromaIndex
 
     store = ChromaIndex(tmp_path / "db")

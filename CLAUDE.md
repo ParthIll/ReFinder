@@ -22,11 +22,11 @@ Nothing records in the background. See `docs/ROADMAP.md` and `docs/decisions/`.
 
 Key code: `evaluation/server.py` (FastAPI app), `evaluation/database.py` (`ChromaIndex`: manifest + BM25 + Chroma,
 ranking), `refinder/extract.py` (pieces with locations), `refinder/embedder.py`, `refinder/models.py` (model
-registry, default `bge-small`), `frontend/` (Tauri + React app), `packaging/` (PyInstaller backend).
+registry, default `leaf-ir`), `frontend/` (Tauri + React app), `packaging/` (PyInstaller backend).
 
 Facts that older notes got wrong: there is no SQLite (state is `manifest.json` in the index folder plus Chroma);
 `/search` allows k up to 100; `refinder/indexer.py` is not used by the server; the app's default model is
-`bge-small`, not MiniLM.
+`leaf-ir`, not MiniLM.
 
 Planning also lives in Notion "ReFinder HQ" (older Feature Backlog IDs like M04, Decision Log DEC01-DEC08). Still
 open from there: chunk overlap is 50 tokens in code vs 40 in the PRD.
