@@ -48,7 +48,7 @@ def test_index_folder_without_supported_files(client, tmp_path):
 def test_models(client):
     body = client.get("/models").json()
     assert {"bge-small", "leaf-ir"} <= {m["key"] for m in body["models"]}
-    assert body["active"] == body["default"] == "bge-small"
+    assert body["active"] == body["default"] == "leaf-ir"
 
 
 # ---------------------------------------------------------------- indexing and status
@@ -63,7 +63,7 @@ def test_index_replace_then_status(client, corpus):
     assert st["state"] == "idle" and st["error"] is None
     assert st["indexed_files"] == 14 and st["chunks"] == st["embedded_chunks"] == st["total_chunks"] > 0
     assert st["folder"] == str(corpus) and st["folders"] == [str(corpus)]
-    assert st["file_types"]["pdf"] == 2 and st["model"] == "bge-small"
+    assert st["file_types"]["pdf"] == 2 and st["model"] == "leaf-ir"
 
 
 def test_switch_model_redoes_vectors(indexed_client):

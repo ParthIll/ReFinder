@@ -49,7 +49,7 @@ MODELS: dict[str, ModelSpec] = {m.key: m for m in (
               max_chunks=20, sampling="head", file_vector=True, reranker="Alibaba-NLP/gte-reranker-modernbert-base",
               w_kw=0.25),  # team 0.653; 0.1 to 1 all within 1.3 pts of it
 )}
-DEFAULT_MODEL = "bge-small"
+DEFAULT_MODEL = "leaf-ir"
 
 
 def get(key: str | None) -> ModelSpec:

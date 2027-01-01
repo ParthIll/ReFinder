@@ -2,7 +2,7 @@
 
 Indexing a folder:  extract text (parallel processes) -> BM25 keyword index (searchable now) -> background thread
 embeds a capped sample of paragraph chunks per file into Chroma, with the model picked in the app
-(refinder/models.py; bge-small by default). Search fuses BM25 and vector rankings (see evaluation/database.py), so
+(refinder/models.py; leaf-ir by default). Search fuses BM25 and vector rankings (see evaluation/database.py), so
 results improve while embedding runs. POST /model switches an index to another model without re-reading files.
 """
 
@@ -45,7 +45,7 @@ class IndexRequest(BaseModel):
     # "replace": the index becomes this folder only. "add": index this folder's new files alongside the folders
     # already indexed, without re-reading or re-embedding those.
     mode: str = "replace"
-    # Embedding model key from GET /models, for "replace" (default: the current index's model, else bge-small).
+    # Embedding model key from GET /models, for "replace" (default: the current index's model, else leaf-ir).
     # "add" always keeps the index's model, so one index never mixes two models' vectors.
     model: str | None = None
 
